@@ -1,0 +1,126 @@
+use crate::win_desktop;
+use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
+use tauri::tray::TrayIconBuilder;
+use tauri::{AppHandle, Emitter, Manager};
+use tauri_plugin_autostart::ManagerExt;
+use widget_core::cache::LocalStorage;
+
+pub fn setup_tray(app: &AppHandle, storage: LocalStorage) -> tauri::Result<()> {
+    let cfg = storage.load_config();
+    let is_pinned = cfg.display.window_mode == "desktop_pinned";
+    let is_locked = cfg.display.locked_position;
+    let is_auto = app.autolaunch().is_enabled().unwrap_or(false);
+
+    let refresh_item = MenuItem::with_id(app, "refresh", "Actualizar cotizaciones", true, None::<&str>)?;
+    let privacy_item = MenuItem::with_id(app, "toggle_privacy", "Alternar modo Privacidad (% / €)", true, None::<&str>)?;
+    let settings_item = MenuItem::with_id(app, "open_settings", "Ajustes…", true, None::<&str>)?;
+    let sep1 = PredefinedMenuItem::separator(app)?;
+
+    let pin_desktop = CheckMenuItem::with_id(app, "mode_pinned", "Fijado al escritorio", true, is_pinned, None::<&str>)?;
+    let pin_top = CheckMenuItem::with_id(app, "mode_top", "Siempre encima", true, !is_pinned, None::<&str>)?;
+    let lock_item = CheckMenuItem::with_id(app, "toggle_lock", "Bloquear posición", true, is_locked, None::<&str>)?;
+    let auto_item = CheckMenuItem::with_id(app, "toggle_auto", "Iniciar con Windows", true, is_auto, None::<&str>)?;
+    let sep2 = PredefinedMenuItem::separator(app)?;
+
+    let center_item = MenuItem::with_id(app, "center", "Centrar ventana", true, None::<&str>)?;
+    let quit_item = MenuItem::with_id(app, "quit", "Salir", true, None::<&str>)?;
+
+    let menu = Menu::with_items(
+        app,
+        &[
+            &refresh_item,
+            &privacy_item,
+            &settings_item,
+            &sep1,
+            &pin_desktop,
+            &pin_top,
+            &lock_item,
+            &auto_item,
+            &sep2,
+            &center_item,
+            &quit_item,
+        ],
+    )?;
+
+    let pin_desktop_c = pin_desktop.clone();
+    let pin_top_c = pin_top.clone();
+    let lock_c = lock_item.clone();
+    let auto_c = auto_item.clone();
+
+    let mut builder = TrayIconBuilder::new()
+        .menu(&menu)
+        .tooltip("Vanguard Portfolio Widget")
+        .on_menu_event(move |app, event| {
+            let id = event.id().as_ref();
+            match id {
+                "refresh" => {
+                    let _ = app.emit("tray://refresh", ());
+                }
+                "toggle_privacy" => {
+                    let _ = app.emit("tray://toggle-privacy", ());
+                }
+                "open_settings" => {
+                    let _ = app.emit("tray://open-settings", ());
+                }
+                "mode_pinned" => {
+                    let mut c = storage.load_config();
+                    c.display.window_mode = "desktop_pinned".to_string();
+                    c.updated_at = chrono::Utc::now().to_rfc3339();
+                    let _ = storage.save_config(&c);
+                    let _ = pin_desktop_c.set_checked(true);
+                    let _ = pin_top_c.set_checked(false);
+                    if let Some(win) = app.get_webview_window("main") {
+                        win_desktop::set_window_mode(&win, true);
+                    }
+                    let _ = app.emit("config://updated", c);
+                }
+                "mode_top" => {
+                    let mut c = storage.load_config();
+                    c.display.window_mode = "always_on_top".to_string();
+                    c.updated_at = chrono::Utc::now().to_rfc3339();
+                    let _ = storage.save_config(&c);
+                    let _ = pin_desktop_c.set_checked(false);
+                    let _ = pin_top_c.set_checked(true);
+                    if let Some(win) = app.get_webview_window("main") {
+                        win_desktop::set_window_mode(&win, false);
+                    }
+                    let _ = app.emit("config://updated", c);
+                }
+                "toggle_lock" => {
+                    let mut c = storage.load_config();
+                    c.display.locked_position = !c.display.locked_position;
+                    c.updated_at = chrono::Utc::now().to_rfc3339();
+                    let _ = storage.save_config(&c);
+                    let _ = lock_c.set_checked(c.display.locked_position);
+                    let _ = app.emit("config://updated", c);
+                }
+                "toggle_auto" => {
+                    let current = app.autolaunch().is_enabled().unwrap_or(false);
+                    if current {
+                        let _ = app.autolaunch().disable();
+                        let _ = auto_c.set_checked(false);
+                    } else {
+                        let _ = app.autolaunch().enable();
+                        let _ = auto_c.set_checked(true);
+                    }
+                }
+                "center" => {
+                    if let Some(win) = app.get_webview_window("main") {
+                        let _ = win.center();
+                        let _ = win.show();
+                    }
+                }
+                "quit" => {
+                    app.exit(0);
+                }
+                _ => {}
+            }
+        });
+
+    if let Some(icon) = app.default_window_icon() {
+        builder = builder.icon(icon.clone());
+    }
+
+    let _tray = builder.build(app)?;
+    Ok(())
+}

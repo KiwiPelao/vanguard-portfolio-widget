@@ -1,0 +1,31 @@
+:root {
+  --bg-opacity: 1;
+  --widget-bg: rgba(0, 0, 0, var(--bg-opacity));
+  --surface-elevated: rgba(20, 20, 22, 0.96);
+  --surface-card: rgba(28, 28, 30, 0.85);
+  --surface-hover: rgba(255, 255, 255, 0.055);
+  --surface-active: rgba(255, 255, 255, 0.085);
+  --border-hairline: rgba(255, 255, 255, 0.09);
+  --divider-subtle: rgba(255, 255, 255, 0.08);
+
+  --text-primary: #ffffff;
+  --text-secondary: #8e8e93;
+  --text-tertiary: #5c5c61;
+
+  --apple-green: #30d158;
+  --apple-green-bg: rgba(48, 209, 88, 0.16);
+  --apple-green-solid: #28b94c;
+  --apple-red: #ff453a;
+  --apple-red-bg: rgba(255, 69, 58, 0.16);
+  --apple-red-solid: #ff453a;
+  --apple-blue: #0a84ff;
+  --apple-amber: #ff9f0a;
+
+  --radius-widget: 22px;
+  --radius-pill: 7px;
+  --radius-control: 9px;
+  --radius-sheet: 18px;
+
+  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text",
+    "Segoe UI Variable", "Segoe UI", "Inter", system-ui, sans-serif;
+}

@@ -1,0 +1,48 @@
+import path from "node:path";
+import { defineConfig } from "vite";
+import react from "@vitejs/plugin-react";
+import { viteSingleFile } from "vite-plugin-singlefile";
+
+const isSingleFile = process.env.BUILD_SINGLEFILE === "1";
+
+export default defineConfig({
+  plugins: isSingleFile ? [react(), viteSingleFile()] : [react()],
+  clearScreen: false,
+  resolve: {
+    alias: {
+      "@portfolio/core": path.resolve(__dirname, "../../packages/core/src/index.ts"),
+    },
+  },
+  server: {
+    port: 1420,
+    strictPort: true,
+    host: "0.0.0.0",
+    proxy: {
+      "/api/yahoo": {
+        target: "https://query1.finance.yahoo.com",
+        changeOrigin: true,
+        rewrite: (p) => p.replace(/^\/api\/yahoo/, ""),
+        headers: {
+          "User-Agent":
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+          Accept: "application/json",
+        },
+      },
+      "/api/ft": {
+        target: "https://markets.ft.com",
+        changeOrigin: true,
+        rewrite: (p) => p.replace(/^\/api\/ft/, ""),
+        headers: {
+          "User-Agent":
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+          Accept: "text/html",
+        },
+      },
+    },
+  },
+  build: {
+    outDir: isSingleFile ? "dist-preview" : "dist",
+    target: "es2022",
+    emptyOutDir: true,
+  },
+});

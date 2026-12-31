@@ -1,0 +1,102 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://vanguard-portfolio-widget.local/schemas/portfolio-schema.v1.json",
+  "title": "Vanguard Portfolio Widget Config v1",
+  "description": "Shared configuration schema stored in Google Drive (Fondos/portfolio.json) for both Windows 11 Desktop Widget (Phase 1) and Android AppWidget (Phase 2). Daily NAV histories are cached locally on each device.",
+  "type": "object",
+  "required": [
+    "schemaVersion",
+    "updatedAt",
+    "portfolioName",
+    "currency",
+    "display",
+    "contributions",
+    "funds"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "schemaVersion": {
+      "const": 1
+    },
+    "updatedAt": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "portfolioName": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64
+    },
+    "currency": {
+      "const": "EUR"
+    },
+    "display": {
+      "type": "object",
+      "required": [
+        "defaultMode",
+        "defaultRange",
+        "backgroundOpacity",
+        "windowMode",
+        "lockedPosition"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "defaultMode": {
+          "type": "string",
+          "enum": ["percent", "eur"]
+        },
+        "defaultRange": {
+          "type": "string",
+          "enum": ["1S", "1M", "3M", "YTD", "1A", "3A"]
+        },
+        "backgroundOpacity": {
+          "type": "number",
+          "minimum": 0.65,
+          "maximum": 1.0
+        },
+        "windowMode": {
+          "type": "string",
+          "enum": ["desktop_pinned", "always_on_top"]
+        },
+        "lockedPosition": {
+          "type": "boolean"
+        }
+      }
+    },
+    "contributions": {
+      "type": "object",
+      "required": ["totalContributedEur"],
+      "additionalProperties": false,
+      "properties": {
+        "totalContributedEur": {
+          "type": "number",
+          "minimum": 0
+        }
+      }
+    },
+    "funds": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": ["isin", "targetWeight", "shares"],
+        "additionalProperties": false,
+        "properties": {
+          "isin": {
+            "type": "string",
+            "pattern": "^[A-Z]{2}[A-Z0-9]{9}[0-9]$"
+          },
+          "targetWeight": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1
+          },
+          "shares": {
+            "type": "number",
+            "minimum": 0
+          }
+        }
+      }
+    }
+  }
+}

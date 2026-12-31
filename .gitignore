@@ -1,0 +1,14 @@
+node_modules/
+dist/
+dist-preview/
+target/
+apps/desktop/src-tauri/target/
+apps/desktop/src-tauri/crates/widget_core/target/
+*.local
+.env
+.env.*
+nav_cache.json
+portfolio.backup.json
+drive_tokens.json
+.DS_Store
+Thumbs.db

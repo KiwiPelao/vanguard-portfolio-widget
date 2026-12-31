@@ -1,0 +1,21 @@
+{
+  "name": "vanguard-portfolio-widget",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Minimalist Apple Stocks-style Vanguard portfolio desktop widget (Windows 11 / Tauri v2) sharing schema v1 with Android (Phase 2).",
+  "workspaces": [
+    "packages/core",
+    "apps/desktop"
+  ],
+  "scripts": {
+    "dev": "npm run dev --workspace=@portfolio/desktop",
+    "test": "npm test --workspace=@portfolio/core",
+    "typecheck": "npm run typecheck --workspace=@portfolio/core && npm run typecheck --workspace=@portfolio/desktop",
+    "build": "npm run build --workspace=@portfolio/core && npm run build --workspace=@portfolio/desktop",
+    "build:preview": "BUILD_SINGLEFILE=1 npm run build --workspace=@portfolio/desktop",
+    "tauri": "npm run tauri --workspace=@portfolio/desktop"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}
