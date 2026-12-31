@@ -1,36 +1,56 @@
-import { formatEurES, formatShortDateES, formatWeightES, type FundAnalytics } from "@portfolio/core";
+import {
+  formatEurES,
+  formatShortDateES,
+  formatWeightES,
+  type DisplayMode,
+  type FundAnalytics,
+} from "@portfolio/core";
 
 interface FundMetricsBarProps {
   fund: FundAnalytics;
+  mode: DisplayMode;
+  hasRealPositions: boolean;
   onOpenFactsheet: () => void;
 }
 
-export function FundMetricsBar({ fund, onOpenFactsheet }: FundMetricsBarProps) {
-  const showDrift = fund.realWeight !== null && fund.weightDriftPct !== null;
+export function FundMetricsBar({
+  fund,
+  mode,
+  hasRealPositions,
+  onOpenFactsheet,
+}: FundMetricsBarProps) {
+  const showEur = mode === "eur" && hasRealPositions && fund.valueEur !== null;
+  const showDrift = showEur && fund.realWeight !== null && fund.weightDriftPct !== null;
   const isSignificantDrift = fund.weightDriftPct !== null && Math.abs(fund.weightDriftPct) >= 2.0;
 
   return (
     <div className="fund-metrics-bar">
       <div className="metrics-line num">
-        <span>
-          NAV <strong>{formatEurES(fund.latestNav, { decimals: 2 })}</strong>
-        </span>
+        {showEur && fund.valueEur !== null ? (
+          <span>
+            Posición <strong>{formatEurES(fund.valueEur, { decimals: 2 })}</strong>
+          </span>
+        ) : (
+          <span>
+            Peso <strong>{formatWeightES(fund.targetWeight, 1)}</strong>
+          </span>
+        )}
         <span className="sep">·</span>
         <span>{formatShortDateES(fund.lastNavDate)}</span>
         <span className="sep">·</span>
         <span>{fund.isin}</span>
-        <span className="sep">·</span>
-        <span>
-          Peso{" "}
-          {showDrift && fund.realWeight !== null ? (
-            <strong className={isSignificantDrift ? "drift-pos" : "drift-ok"}>
-              {formatWeightES(fund.realWeight, 1)}
-            </strong>
-          ) : (
-            <strong>{formatWeightES(fund.targetWeight, 0)}</strong>
-          )}
-          {showDrift && ` (obj. ${formatWeightES(fund.targetWeight, 0)})`}
-        </span>
+        {showDrift && fund.realWeight !== null && (
+          <>
+            <span className="sep">·</span>
+            <span>
+              Peso{" "}
+              <strong className={isSignificantDrift ? "drift-pos" : "drift-ok"}>
+                {formatWeightES(fund.realWeight, 1)}
+              </strong>
+              {` (obj. ${formatWeightES(fund.targetWeight, 0)})`}
+            </span>
+          </>
+        )}
         <span className="sep">·</span>
         <span>OCF {formatWeightES(fund.ocf, 2)}</span>
       </div>

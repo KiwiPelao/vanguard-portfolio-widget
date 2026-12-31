@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   DEFAULT_DRIVE_FOLDER_ID,
   cloneDefaultConfig,
@@ -14,7 +14,7 @@ import { AreaChart, type ChartDatum } from "./components/AreaChart.tsx";
 import { FactsheetDrawer } from "./components/FactsheetDrawer.tsx";
 import { FundList } from "./components/FundList.tsx";
 import { FundMetricsBar } from "./components/FundMetricsBar.tsx";
-import { HeroHeader, type ScrubState } from "./components/HeroHeader.tsx";
+import { HeroHeader, type ScrubSelection } from "./components/HeroHeader.tsx";
 import { SettingsSheet } from "./components/SettingsSheet.tsx";
 import { WidgetShell } from "./components/WidgetShell.tsx";
 import { getBridge, type DriveSyncStatus } from "./services/bridge.ts";
@@ -40,11 +40,24 @@ export default function App() {
   const [selectedIsin, setSelectedIsin] = useState<string | null>(null);
   const [factsheetIsin, setFactsheetIsin] = useState<string | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [scrub, setScrub] = useState<ScrubState | null>(null);
+  const [scrub, setScrub] = useState<ScrubSelection | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [toast, setToast] = useState<string | null>(null);
   const [driveStatus, setDriveStatus] = useState<DriveSyncStatus>(INITIAL_DRIVE);
   const [autostart, setAutostart] = useState(false);
+  const toastTimerRef = useRef<number | null>(null);
+
+  const showToast = useCallback((message: string) => {
+    setToast(message);
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    toastTimerRef.current = window.setTimeout(() => {
+      setToast(null);
+      toastTimerRef.current = null;
+    }, 2400);
+  }, []);
 
   const loadMarketData = useCallback(
     async (forceRefresh = false) => {
@@ -55,7 +68,7 @@ export default function App() {
         setSeriesMap(res.series);
         setDataOrigin(res.origin);
       } catch (e) {
-        setError(e instanceof Error ? e.message : "No se pudieron cargar los NAVs.");
+        setError(e instanceof Error ? e.message : "No se pudieron cargar los datos.");
       } finally {
         setRefreshing(false);
       }
@@ -87,6 +100,9 @@ export default function App() {
     })();
     return () => {
       mounted = false;
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+      }
     };
   }, [bridge, loadMarketData]);
 
@@ -126,6 +142,16 @@ export default function App() {
     }
   }, [seriesMap, config, range]);
 
+  const latestNavByIsin = useMemo(() => {
+    const map: Record<string, number> = {};
+    if (analytics) {
+      for (const f of analytics.funds) {
+        map[f.isin] = f.latestNav;
+      }
+    }
+    return map;
+  }, [analytics]);
+
   const selectedFund = useMemo(
     () => (selectedIsin && analytics ? analytics.funds.find((f) => f.isin === selectedIsin) ?? null : null),
     [analytics, selectedIsin],
@@ -144,6 +170,7 @@ export default function App() {
     return analytics.chartPoints.map((pt) => ({
       date: pt.date,
       returnPct: pt.returnPct,
+      indexValue: pt.indexValue,
       eurValue: pt.eurValue,
       navValue: null,
     }));
@@ -173,13 +200,21 @@ export default function App() {
   };
 
   const handleToggleWindowMode = async () => {
-    const nextMode = config.display.windowMode === "desktop_pinned" ? "always_on_top" : "desktop_pinned";
+    const nextMode = config.display.windowMode === "always_on_top" ? "normal" : "always_on_top";
     const saved = await bridge.saveConfig({
       ...config,
       display: { ...config.display, windowMode: nextMode },
     });
     setConfig(saved);
     await bridge.setWindowMode(nextMode);
+  };
+
+  const handleCloseWindow = () => {
+    if (bridge.isTauri) {
+      void bridge.closeWindow();
+    } else {
+      showToast("En Windows 11 este botón cierra el widget");
+    }
   };
 
   const handleConnectDrive = async (clientId: string, folderId: string) => {
@@ -205,7 +240,11 @@ export default function App() {
 
   const activeReturnPct = selectedFund ? selectedFund.periodReturnPct : (analytics?.periodReturnPct ?? 0);
   const activeDailyPct = selectedFund ? selectedFund.dailyReturnPct : (analytics?.dailyReturnPct ?? 0);
-  const isPositiveChart = (scrub ? scrub.returnPct : activeReturnPct) >= -0.0005;
+  const isPositiveChart = scrub
+    ? scrub.kind === "range"
+      ? scrub.isPositive
+      : scrub.returnPct >= -0.0005
+    : activeReturnPct >= -0.0005;
   const anyStale = Boolean(analytics?.funds.some((f) => f.isStale)) || dataOrigin === "cache";
 
   const widgetContent = (
@@ -222,6 +261,7 @@ export default function App() {
       refreshing={refreshing}
       onRefresh={() => void loadMarketData(true)}
       onOpenSettings={() => setSettingsOpen(true)}
+      onClose={handleCloseWindow}
       windowMode={config.display.windowMode}
       onToggleWindowMode={() => void handleToggleWindowMode()}
       lockedPosition={config.display.lockedPosition}
@@ -239,7 +279,7 @@ export default function App() {
         </div>
       ) : !analytics ? (
         <div className="center-state">
-          <div>Cargando valores liquidativos…</div>
+          <div>Cargando posiciones…</div>
         </div>
       ) : (
         <>
@@ -255,8 +295,10 @@ export default function App() {
             periodDeltaEur={selectedFund ? selectedFund.periodDeltaEur : analytics.periodDeltaEur}
             totalGainEur={analytics.totalGainEur}
             totalGainPct={analytics.totalGainPct}
-            fundLatestNav={selectedFund ? selectedFund.latestNav : null}
             fundCategory={selectedFund ? selectedFund.category : null}
+            fundWeightRatio={
+              selectedFund ? (selectedFund.realWeight ?? selectedFund.targetWeight) : null
+            }
             scrub={scrub}
           />
 
@@ -274,6 +316,8 @@ export default function App() {
           {selectedFund && (
             <FundMetricsBar
               fund={selectedFund}
+              mode={displayMode}
+              hasRealPositions={analytics.hasRealPositions}
               onOpenFactsheet={() => setFactsheetIsin(selectedFund.isin)}
             />
           )}
@@ -288,7 +332,7 @@ export default function App() {
 
           <footer className="widget-footer num">
             <span className="footer-left">
-              <span>NAV oficial</span>
+              <span>Cierre oficial</span>
               <span>·</span>
               <span>{formatShortDateES(analytics.lastNavDate)}</span>
             </span>
@@ -303,6 +347,8 @@ export default function App() {
         </>
       )}
 
+      {toast && <div className="preview-toast">{toast}</div>}
+
       {factsheetIsin && (
         <FactsheetDrawer isin={factsheetIsin} onClose={() => setFactsheetIsin(null)} />
       )}
@@ -310,6 +356,7 @@ export default function App() {
       {settingsOpen && (
         <SettingsSheet
           config={config}
+          latestNavByIsin={latestNavByIsin}
           driveStatus={driveStatus}
           autostart={autostart}
           isTauri={bridge.isTauri}
@@ -334,7 +381,7 @@ export default function App() {
       <div className="preview-caption">
         <span className="dot" />
         <span>
-          Vista previa interactiva · Desliza sobre el gráfico · Clic en un fondo para ver ficha · Ojo para modo €/%
+          Vista previa · Pincha y arrastra el gráfico para medir un rango · Clic en un fondo para ver ficha · Ojo para €/%
         </span>
       </div>
     </main>

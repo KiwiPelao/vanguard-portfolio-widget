@@ -32,10 +32,15 @@ export function FundList({
         const isNeg = fund.periodReturnPct < -0.0005;
         const pillClass = isPos ? "pos" : isNeg ? "neg" : "flat";
 
+        const rightTopValue =
+          showEur && fund.valueEur !== null
+            ? formatEurES(fund.valueEur, { decimals: 2 })
+            : formatWeightES(fund.targetWeight, 1);
+
         const sub =
-          showEur && fund.valueEur !== null && fund.realWeight !== null
-            ? `${formatEurES(fund.valueEur, { decimals: 0 })} · ${formatWeightES(fund.realWeight, 1)}`
-            : `${formatWeightES(fund.targetWeight, 0)} · ${fund.category}`;
+          showEur && fund.realWeight !== null
+            ? `${formatWeightES(fund.realWeight, 1)} · ${fund.category}`
+            : fund.category;
 
         return (
           <button
@@ -53,7 +58,7 @@ export function FundList({
             <Sparkline points={fund.sparkline} isPositive={!isNeg} />
 
             <div className="fund-quotes num">
-              <div className="fund-nav">{formatEurES(fund.latestNav, { decimals: 2 })}</div>
+              <div className="fund-nav">{rightTopValue}</div>
               <div className={`return-pill ${pillClass}`}>{formatPercentES(fund.periodReturnPct)}</div>
             </div>
           </button>

@@ -1,26 +1,28 @@
 use tauri::WebviewWindow;
 use widget_core::types::WindowGeometry;
 
-/// Applies Windows 11 (including 24H2) desktop pinning:
-/// - `WS_EX_TOOLWINDOW` hides the widget from Alt+Tab and the taskbar.
-/// - When `pinned == true`, installs a window subclass intercepting
-///   `WM_WINDOWPOSCHANGING` to keep `hwndInsertAfter = HWND_BOTTOM`,
-///   so clicking the widget never covers normal app windows (and avoids
-///   WebView2 reparenting glitches under Win11 24H2 WorkerW).
+/// Manages Windows 11 window layering while keeping the widget natively accessible
+/// via Alt+Tab and the Taskbar (no `WS_EX_TOOLWINDOW` override).
+/// Supported modes:
+/// - `"normal"` (default): standard focusable window visible in Alt+Tab and Taskbar.
+/// - `"always_on_top"`: floats above normal windows, still accessible in Alt+Tab.
+/// - `"desktop_pinned"`: stays behind normal windows via `WM_WINDOWPOSCHANGING` → `HWND_BOTTOM`,
+///   still accessible in Alt+Tab without reparenting WebView2 into `Progman`/`WorkerW`.
 #[cfg(target_os = "windows")]
 mod imp {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
-    use windows::Win32::Graphics::Gdi::{MonitorFromRect, GetMonitorInfoW, MONITORINFO, MONITOR_DEFAULTTONULL};
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MonitorFromRect, MONITORINFO, MONITOR_DEFAULTTONULL,
+    };
     use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, HWND_BOTTOM,
-        HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, WINDOWPOS,
-        WM_WINDOWPOSCHANGING, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+        SetWindowPos, HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE,
+        SWP_NOSIZE, WINDOWPOS, WM_WINDOWPOSCHANGING,
     };
 
-    static PINNED_STATE: AtomicBool = AtomicBool::new(true);
+    static PINNED_STATE: AtomicBool = AtomicBool::new(false);
     static SUBCLASS_INSTALLED: AtomicBool = AtomicBool::new(false);
     const SUBCLASS_ID: usize = 0x5641_4E47; // "VANG"
 
@@ -39,56 +41,68 @@ mod imp {
         DefSubclassProc(hwnd, msg, wparam, lparam)
     }
 
-    pub fn setup_tool_window(window: &WebviewWindow, pinned: bool) {
+    pub fn setup_tool_window(window: &WebviewWindow, mode: &str) {
         if let Ok(hwnd_raw) = window.hwnd() {
             let hwnd = HWND(hwnd_raw.0);
             unsafe {
-                let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-                let desired = (ex_style | (WS_EX_TOOLWINDOW.0 as isize)) & !(WS_EX_APPWINDOW.0 as isize);
-                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, desired);
-
                 if !SUBCLASS_INSTALLED.swap(true, Ordering::SeqCst) {
                     let _ = SetWindowSubclass(hwnd, Some(subclass_proc), SUBCLASS_ID, 0);
                 }
             }
-            set_window_mode(window, pinned);
+            set_window_mode(window, mode);
         }
     }
 
-    pub fn set_window_mode(window: &WebviewWindow, pinned: bool) {
+    pub fn set_window_mode(window: &WebviewWindow, mode: &str) {
+        let pinned = mode == "desktop_pinned";
         PINNED_STATE.store(pinned, Ordering::SeqCst);
         if let Ok(hwnd_raw) = window.hwnd() {
             let hwnd = HWND(hwnd_raw.0);
             unsafe {
-                if pinned {
-                    let _ = SetWindowPos(
-                        hwnd,
-                        HWND_BOTTOM,
-                        0,
-                        0,
-                        0,
-                        0,
-                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                    );
-                } else {
-                    let _ = SetWindowPos(
-                        hwnd,
-                        HWND_NOTOPMOST,
-                        0,
-                        0,
-                        0,
-                        0,
-                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                    );
-                    let _ = SetWindowPos(
-                        hwnd,
-                        HWND_TOPMOST,
-                        0,
-                        0,
-                        0,
-                        0,
-                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                    );
+                match mode {
+                    "desktop_pinned" => {
+                        let _ = SetWindowPos(
+                            hwnd,
+                            HWND_NOTOPMOST,
+                            0,
+                            0,
+                            0,
+                            0,
+                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                        );
+                        let _ = SetWindowPos(
+                            hwnd,
+                            HWND_BOTTOM,
+                            0,
+                            0,
+                            0,
+                            0,
+                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                        );
+                    }
+                    "always_on_top" => {
+                        let _ = SetWindowPos(
+                            hwnd,
+                            HWND_TOPMOST,
+                            0,
+                            0,
+                            0,
+                            0,
+                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                        );
+                    }
+                    _ => {
+                        // "normal": standard Alt+Tab window above desktop, below focused apps
+                        let _ = SetWindowPos(
+                            hwnd,
+                            HWND_NOTOPMOST,
+                            0,
+                            0,
+                            0,
+                            0,
+                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                        );
+                    }
                 }
             }
         }
@@ -119,12 +133,12 @@ mod imp {
 mod imp {
     use super::*;
 
-    pub fn setup_tool_window(window: &WebviewWindow, pinned: bool) {
-        set_window_mode(window, pinned);
+    pub fn setup_tool_window(window: &WebviewWindow, mode: &str) {
+        set_window_mode(window, mode);
     }
 
-    pub fn set_window_mode(window: &WebviewWindow, pinned: bool) {
-        let _ = window.set_always_on_top(!pinned);
+    pub fn set_window_mode(window: &WebviewWindow, mode: &str) {
+        let _ = window.set_always_on_top(mode == "always_on_top");
     }
 
     pub fn is_geometry_visible(_geo: &WindowGeometry) -> bool {

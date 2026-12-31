@@ -7,7 +7,10 @@ use widget_core::cache::LocalStorage;
 
 pub fn setup_tray(app: &AppHandle, storage: LocalStorage) -> tauri::Result<()> {
     let cfg = storage.load_config();
-    let is_pinned = cfg.display.window_mode == "desktop_pinned";
+    let cur_mode = cfg.display.window_mode.as_str();
+    let is_normal = cur_mode != "always_on_top" && cur_mode != "desktop_pinned";
+    let is_top = cur_mode == "always_on_top";
+    let is_pinned = cur_mode == "desktop_pinned";
     let is_locked = cfg.display.locked_position;
     let is_auto = app.autolaunch().is_enabled().unwrap_or(false);
 
@@ -16,8 +19,9 @@ pub fn setup_tray(app: &AppHandle, storage: LocalStorage) -> tauri::Result<()> {
     let settings_item = MenuItem::with_id(app, "open_settings", "Ajustes…", true, None::<&str>)?;
     let sep1 = PredefinedMenuItem::separator(app)?;
 
-    let pin_desktop = CheckMenuItem::with_id(app, "mode_pinned", "Fijado al escritorio", true, is_pinned, None::<&str>)?;
-    let pin_top = CheckMenuItem::with_id(app, "mode_top", "Siempre encima", true, !is_pinned, None::<&str>)?;
+    let mode_normal = CheckMenuItem::with_id(app, "mode_normal", "Ventana normal (Alt+Tab)", true, is_normal, None::<&str>)?;
+    let mode_top = CheckMenuItem::with_id(app, "mode_top", "Siempre encima", true, is_top, None::<&str>)?;
+    let mode_pinned = CheckMenuItem::with_id(app, "mode_pinned", "Fijado al fondo", true, is_pinned, None::<&str>)?;
     let lock_item = CheckMenuItem::with_id(app, "toggle_lock", "Bloquear posición", true, is_locked, None::<&str>)?;
     let auto_item = CheckMenuItem::with_id(app, "toggle_auto", "Iniciar con Windows", true, is_auto, None::<&str>)?;
     let sep2 = PredefinedMenuItem::separator(app)?;
@@ -32,8 +36,9 @@ pub fn setup_tray(app: &AppHandle, storage: LocalStorage) -> tauri::Result<()> {
             &privacy_item,
             &settings_item,
             &sep1,
-            &pin_desktop,
-            &pin_top,
+            &mode_normal,
+            &mode_top,
+            &mode_pinned,
             &lock_item,
             &auto_item,
             &sep2,
@@ -42,10 +47,28 @@ pub fn setup_tray(app: &AppHandle, storage: LocalStorage) -> tauri::Result<()> {
         ],
     )?;
 
-    let pin_desktop_c = pin_desktop.clone();
-    let pin_top_c = pin_top.clone();
+    let normal_c = mode_normal.clone();
+    let top_c = mode_top.clone();
+    let pinned_c = mode_pinned.clone();
     let lock_c = lock_item.clone();
     let auto_c = auto_item.clone();
+
+    let apply_mode = move |app: &AppHandle, storage: &LocalStorage, next: &str| {
+        let mut c = storage.load_config();
+        c.display.window_mode = next.to_string();
+        c.updated_at = chrono::Utc::now().to_rfc3339();
+        let _ = storage.save_config(&c);
+        let _ = normal_c.set_checked(next == "normal");
+        let _ = top_c.set_checked(next == "always_on_top");
+        let _ = pinned_c.set_checked(next == "desktop_pinned");
+        if let Some(win) = app.get_webview_window("main") {
+            win_desktop::set_window_mode(&win, next);
+            if next == "normal" {
+                let _ = win.set_focus();
+            }
+        }
+        let _ = app.emit("config://updated", c);
+    };
 
     let mut builder = TrayIconBuilder::new()
         .menu(&menu)
@@ -62,30 +85,9 @@ pub fn setup_tray(app: &AppHandle, storage: LocalStorage) -> tauri::Result<()> {
                 "open_settings" => {
                     let _ = app.emit("tray://open-settings", ());
                 }
-                "mode_pinned" => {
-                    let mut c = storage.load_config();
-                    c.display.window_mode = "desktop_pinned".to_string();
-                    c.updated_at = chrono::Utc::now().to_rfc3339();
-                    let _ = storage.save_config(&c);
-                    let _ = pin_desktop_c.set_checked(true);
-                    let _ = pin_top_c.set_checked(false);
-                    if let Some(win) = app.get_webview_window("main") {
-                        win_desktop::set_window_mode(&win, true);
-                    }
-                    let _ = app.emit("config://updated", c);
-                }
-                "mode_top" => {
-                    let mut c = storage.load_config();
-                    c.display.window_mode = "always_on_top".to_string();
-                    c.updated_at = chrono::Utc::now().to_rfc3339();
-                    let _ = storage.save_config(&c);
-                    let _ = pin_desktop_c.set_checked(false);
-                    let _ = pin_top_c.set_checked(true);
-                    if let Some(win) = app.get_webview_window("main") {
-                        win_desktop::set_window_mode(&win, false);
-                    }
-                    let _ = app.emit("config://updated", c);
-                }
+                "mode_normal" => apply_mode(app, &storage, "normal"),
+                "mode_top" => apply_mode(app, &storage, "always_on_top"),
+                "mode_pinned" => apply_mode(app, &storage, "desktop_pinned"),
                 "toggle_lock" => {
                     let mut c = storage.load_config();
                     c.display.locked_position = !c.display.locked_position;
@@ -108,6 +110,7 @@ pub fn setup_tray(app: &AppHandle, storage: LocalStorage) -> tauri::Result<()> {
                     if let Some(win) = app.get_webview_window("main") {
                         let _ = win.center();
                         let _ = win.show();
+                        let _ = win.set_focus();
                     }
                 }
                 "quit" => {

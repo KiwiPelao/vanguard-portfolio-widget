@@ -41,6 +41,7 @@ export interface PlatformBridge {
   disconnectDrive(): Promise<DriveSyncStatus>;
   setWindowMode(mode: WindowMode): Promise<void>;
   setLockedPosition(locked: boolean): Promise<void>;
+  closeWindow(): Promise<void>;
   getAutostart(): Promise<boolean>;
   setAutostart(enabled: boolean): Promise<void>;
 }
@@ -137,6 +138,14 @@ function createTauriBridge(): PlatformBridge {
     },
     async setLockedPosition(locked) {
       await tauriInvoke<void>("set_locked_position", { locked });
+    },
+    async closeWindow() {
+      try {
+        await tauriInvoke<void>("close_widget");
+      } catch {
+        const { getCurrentWindow } = await import("@tauri-apps/api/window");
+        await getCurrentWindow().close();
+      }
     },
     async getAutostart() {
       const { isEnabled } = await import("@tauri-apps/plugin-autostart");
@@ -277,6 +286,7 @@ function createBrowserBridge(): PlatformBridge {
     },
     async setWindowMode() {},
     async setLockedPosition() {},
+    async closeWindow() {},
     async getAutostart() {
       return autostartPreview;
     },

@@ -43,4 +43,13 @@ describe("schema validation and helpers", () => {
     expect(merged.winner).toBe("remote");
     expect(merged.config.portfolioName).toBe("Cartera Remota");
   });
+
+  it("defaults to 'normal' windowMode for Alt+Tab compatibility and accepts all 3 modes", () => {
+    const cfg = cloneDefaultConfig();
+    expect(cfg.display.windowMode).toBe("normal");
+    for (const mode of ["normal", "always_on_top", "desktop_pinned"] as const) {
+      cfg.display.windowMode = mode;
+      expect(validatePortfolioConfig(cfg).valid).toBe(true);
+    }
+  });
 });

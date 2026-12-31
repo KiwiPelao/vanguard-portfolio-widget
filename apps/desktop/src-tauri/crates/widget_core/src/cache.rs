@@ -66,7 +66,12 @@ impl LocalStorage {
 
     pub fn load_config(&self) -> PortfolioConfigV1 {
         if let Ok(content) = fs::read_to_string(self.config_path()) {
-            if let Ok(cfg) = serde_json::from_str::<PortfolioConfigV1>(&content) {
+            if let Ok(mut cfg) = serde_json::from_str::<PortfolioConfigV1>(&content) {
+                if cfg.updated_at == "2026-12-31T14:51:00Z"
+                    && cfg.display.window_mode == "desktop_pinned"
+                {
+                    cfg.display.window_mode = "normal".to_string();
+                }
                 return cfg;
             }
         }

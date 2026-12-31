@@ -9,7 +9,7 @@
    - Preparada para tarjeta unificada redimensionable (modos compacto y con barra de métricas/ficha desplegable).
 3. **Capa Windows 11 aislada (`apps/desktop/src-tauri/src/win_desktop.rs` y `tray.rs`):**
    - Todo el código Win32 debe quedar bajo `#[cfg(target_os = "windows")]` para no romper `cargo test` en Linux.
-   - Compatibilidad Windows 11 24H2+: anclaje al escritorio con `WS_EX_TOOLWINDOW` + `SetWindowSubclass` interceptando `WM_WINDOWPOSCHANGING` (`HWND_BOTTOM`), evitando reparentar WebView2 dentro de `Progman`/`WorkerW`.
+   - Ventana normal accesible vía `Alt+Tab` y barra de tareas por defecto (`skipTaskbar: false`, sin `WS_EX_TOOLWINDOW`), con modos opcionales `always_on_top` y `desktop_pinned` (`SetWindowSubclass` interceptando `WM_WINDOWPOSCHANGING` → `HWND_BOTTOM`, evitando reparentar WebView2 dentro de `Progman`/`WorkerW`).
 
 ## Esquema compartido Windows 11 ↔ Android (Fase 2)
 - La fuente de verdad sincronizada es `Fondos/portfolio.json` en Google Drive (`docs/portfolio-schema.v1.json`, `schemaVersion: 1`: `updatedAt`, `portfolioName`, `currency`, `display`, `contributions.totalContributedEur`, `funds[{ isin, targetWeight, shares }]`).

@@ -3,6 +3,8 @@ import {
   alignSeriesLOCF,
   cloneDefaultConfig,
   computePortfolioAnalytics,
+  computeRangeDelta,
+  distributeSharesByWeights,
   resolveRangeStartIndex,
   type NavSeriesMap,
 } from "./index.ts";
@@ -152,3 +154,63 @@ describe("computePortfolioAnalytics", () => {
     expect(res.funds[0]?.weightDriftPct).toBeCloseTo((6000 / 10400 - 0.44) * 100, 3);
   });
 });
+
+describe("distributeSharesByWeights", () => {
+  it("distributes total EUR capital across the 5 funds matching 44/27/11/10/8 weights", () => {
+    const config = cloneDefaultConfig();
+    const latestNavs: Record<string, number> = {
+      IE00BFPM9V94: 500,
+      IE00BFPM9L96: 250,
+      IE00BFPM9J74: 200,
+      IE00BFRTDD83: 400,
+      IE00BFPM9P35: 320,
+    };
+    const distributed = distributeSharesByWeights(25000, config.funds, latestNavs);
+    const values = distributed.map((f) => f.shares * latestNavs[f.isin]!);
+    expect(values[0]).toBeCloseTo(11000, 2);
+    expect(values[1]).toBeCloseTo(6750, 2);
+    expect(values[2]).toBeCloseTo(2750, 2);
+    expect(values[3]).toBeCloseTo(2500, 2);
+    expect(values[4]).toBeCloseTo(2000, 2);
+    const total = values.reduce((acc, v) => acc + v, 0);
+    expect(total).toBeCloseTo(25000, 2);
+  });
+
+  it("zeros shares when total capital is 0", () => {
+    const config = cloneDefaultConfig();
+    config.funds[0]!.shares = 12;
+    const res = distributeSharesByWeights(0, config.funds, { IE00BFPM9V94: 500 });
+    expect(res.every((f) => f.shares === 0)).toBe(true);
+  });
+});
+
+describe("computeRangeDelta", () => {
+  it("computes positive relative return and EUR delta for model and real series", () => {
+    const model = computeRangeDelta(
+      { returnPct: 10, indexValue: 110, eurValue: null, navValue: null },
+      { returnPct: 21, indexValue: 121, eurValue: null, navValue: null },
+    );
+    expect(model.returnPct).toBeCloseTo(10, 4);
+    expect(model.eurDelta).toBeNull();
+    expect(model.isPositive).toBe(true);
+
+    const eur = computeRangeDelta(
+      { returnPct: 0, eurValue: 20000, navValue: null },
+      { returnPct: 12, eurValue: 22400, navValue: null },
+    );
+    expect(eur.returnPct).toBeCloseTo(12, 4);
+    expect(eur.eurDelta).toBeCloseTo(2400, 2);
+    expect(eur.isPositive).toBe(true);
+  });
+
+  it("computes negative relative return when dragging across a drawdown", () => {
+    const fund = computeRangeDelta(
+      { returnPct: 20, eurValue: 12000, navValue: 600 },
+      { returnPct: 8, eurValue: 10800, navValue: 540 },
+    );
+    expect(fund.returnPct).toBeCloseTo(-10, 4);
+    expect(fund.eurDelta).toBeCloseTo(-1200, 2);
+    expect(fund.isPositive).toBe(false);
+  });
+});
+

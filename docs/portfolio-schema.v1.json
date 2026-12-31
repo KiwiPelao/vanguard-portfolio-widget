@@ -56,7 +56,7 @@
         },
         "windowMode": {
           "type": "string",
-          "enum": ["desktop_pinned", "always_on_top"]
+          "enum": ["normal", "desktop_pinned", "always_on_top"]
         },
         "lockedPosition": {
           "type": "boolean"

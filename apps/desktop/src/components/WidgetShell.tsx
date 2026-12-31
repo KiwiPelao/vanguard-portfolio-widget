@@ -1,6 +1,6 @@
 import type { ReactNode } from "react";
 import type { DisplayMode, WindowMode } from "@portfolio/core";
-import { IconChevronLeft, IconEye, IconPin, IconRefresh, IconSettings } from "./Icons.tsx";
+import { IconChevronLeft, IconClose, IconEye, IconPin, IconRefresh, IconSettings } from "./Icons.tsx";
 
 interface WidgetShellProps {
   title: string;
@@ -12,6 +12,7 @@ interface WidgetShellProps {
   refreshing: boolean;
   onRefresh: () => void;
   onOpenSettings: () => void;
+  onClose: () => void;
   windowMode: WindowMode;
   onToggleWindowMode: () => void;
   lockedPosition: boolean;
@@ -32,6 +33,7 @@ export function WidgetShell({
   refreshing,
   onRefresh,
   onOpenSettings,
+  onClose,
   windowMode,
   onToggleWindowMode,
   lockedPosition,
@@ -42,6 +44,7 @@ export function WidgetShell({
   children,
 }: WidgetShellProps) {
   const isTranslucent = backgroundOpacity < 0.99;
+  const isAlwaysOnTop = windowMode === "always_on_top";
 
   return (
     <div
@@ -107,24 +110,26 @@ export function WidgetShell({
             className={`icon-btn${refreshing ? " spinning" : ""}`}
             onClick={onRefresh}
             disabled={refreshing}
-            title="Actualizar valores liquidativos"
-            aria-label="Actualizar valores liquidativos"
+            title="Actualizar datos"
+            aria-label="Actualizar datos"
           >
             <IconRefresh />
           </button>
           {isTauri && (
             <button
               type="button"
-              className={`icon-btn${windowMode === "always_on_top" ? " active" : ""}`}
+              className={`icon-btn${isAlwaysOnTop ? " active" : ""}`}
               onClick={onToggleWindowMode}
               title={
-                windowMode === "desktop_pinned"
-                  ? "Fijado al escritorio (clic para Siempre encima)"
-                  : "Siempre encima (clic para Fijar al escritorio)"
+                isAlwaysOnTop
+                  ? "Siempre encima (clic para ventana normal Alt+Tab)"
+                  : windowMode === "desktop_pinned"
+                    ? "Fijado al fondo (clic para Siempre encima)"
+                    : "Ventana normal Alt+Tab (clic para Siempre encima)"
               }
               aria-label="Alternar modo de ventana"
             >
-              <IconPin pinned={windowMode === "always_on_top"} />
+              <IconPin pinned={isAlwaysOnTop} />
             </button>
           )}
           <button
@@ -135,6 +140,15 @@ export function WidgetShell({
             aria-label="Abrir ajustes"
           >
             <IconSettings />
+          </button>
+          <button
+            type="button"
+            className="icon-btn close-btn"
+            onClick={onClose}
+            title="Cerrar ventana"
+            aria-label="Cerrar ventana"
+          >
+            <IconClose />
           </button>
         </div>
       </header>

@@ -127,7 +127,7 @@ impl Default for PortfolioConfigV1 {
                 default_mode: "percent".to_string(),
                 default_range: "YTD".to_string(),
                 background_opacity: 1.0,
-                window_mode: "desktop_pinned".to_string(),
+                window_mode: "normal".to_string(),
                 locked_position: false,
             },
             contributions: ContributionsConfig {

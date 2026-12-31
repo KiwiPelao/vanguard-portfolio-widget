@@ -1,5 +1,5 @@
 import { getFundByIsin } from "./funds.ts";
-import type { PortfolioConfigV1, TimeRange } from "./schema.ts";
+import type { FundHoldingConfig, PortfolioConfigV1, TimeRange } from "./schema.ts";
 
 export interface NavPoint {
   date: string; // YYYY-MM-DD
@@ -410,3 +410,69 @@ export function downsamplePoints<T>(points: readonly T[], maxPoints: number): T[
   }
   return out;
 }
+
+/**
+ * Distributes a total EUR capital contribution across funds according to their
+ * target weights and latest official EUR NAVs.
+ */
+export function distributeSharesByWeights(
+  totalCapitalEur: number,
+  funds: readonly FundHoldingConfig[],
+  latestNavByIsin: Readonly<Record<string, number>>,
+): FundHoldingConfig[] {
+  const safeCapital = Number.isFinite(totalCapitalEur) && totalCapitalEur > 0 ? totalCapitalEur : 0;
+  if (safeCapital <= 0) {
+    return funds.map((f) => ({ ...f, shares: 0 }));
+  }
+  const weightSum = funds.reduce((acc, f) => acc + Math.max(0, f.targetWeight), 0);
+  if (weightSum <= 0) {
+    return funds.map((f) => ({ ...f, shares: 0 }));
+  }
+  return funds.map((f) => {
+    const normalizedWeight = Math.max(0, f.targetWeight) / weightSum;
+    const allocatedEur = safeCapital * normalizedWeight;
+    const nav = latestNavByIsin[f.isin] ?? 0;
+    const shares = nav > 0 ? Number((allocatedEur / nav).toFixed(6)) : 0;
+    return { ...f, shares };
+  });
+}
+
+export interface RangePointInput {
+  returnPct: number;
+  indexValue?: number;
+  eurValue: number | null;
+  navValue: number | null;
+}
+
+export interface RangeDeltaResult {
+  returnPct: number;
+  eurDelta: number | null;
+  isPositive: boolean;
+}
+
+/**
+ * Computes exact relative return (%) and EUR delta between two arbitrary points
+ * selected by dragging on the chart (Google Finance style).
+ */
+export function computeRangeDelta(start: RangePointInput, end: RangePointInput): RangeDeltaResult {
+  let returnPct = 0;
+  if (start.navValue !== null && end.navValue !== null && start.navValue > 0) {
+    returnPct = (end.navValue / start.navValue - 1) * 100;
+  } else if (start.eurValue !== null && end.eurValue !== null && start.eurValue > 0) {
+    returnPct = (end.eurValue / start.eurValue - 1) * 100;
+  } else {
+    const sIdx = start.indexValue ?? 100 + start.returnPct;
+    const eIdx = end.indexValue ?? 100 + end.returnPct;
+    returnPct = sIdx > 0 ? (eIdx / sIdx - 1) * 100 : 0;
+  }
+
+  const eurDelta =
+    start.eurValue !== null && end.eurValue !== null ? end.eurValue - start.eurValue : null;
+
+  return {
+    returnPct,
+    eurDelta,
+    isPositive: returnPct >= -0.0005,
+  };
+}
+

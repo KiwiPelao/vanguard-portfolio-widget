@@ -172,12 +172,16 @@ pub fn disconnect_drive(state: State<'_, AppState>) -> Result<DriveSyncStatus, S
 #[tauri::command]
 pub fn set_window_mode(app: AppHandle, mode: String) {
     if let Some(win) = app.get_webview_window("main") {
-        let pinned = mode != "always_on_top";
-        win_desktop::set_window_mode(&win, pinned);
+        win_desktop::set_window_mode(&win, &mode);
     }
 }
 
 #[tauri::command]
 pub fn set_locked_position(_app: AppHandle, _locked: bool) {
     // Drag blocking is enforced client-side via data-tauri-drag-region toggle
+}
+
+#[tauri::command]
+pub fn close_widget(app: AppHandle) {
+    app.exit(0);
 }

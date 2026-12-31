@@ -3,16 +3,29 @@ import {
   formatFullDateES,
   formatPercentES,
   formatShortDateES,
+  formatWeightES,
   type DisplayMode,
   type TimeRange,
 } from "@portfolio/core";
 
-export interface ScrubState {
-  date: string;
-  returnPct: number;
-  eurValue: number | null;
-  navValue: number | null;
-}
+export type ScrubSelection =
+  | {
+      kind: "point";
+      date: string;
+      returnPct: number;
+      eurValue: number | null;
+      navValue: number | null;
+    }
+  | {
+      kind: "range";
+      startDate: string;
+      endDate: string;
+      returnPct: number;
+      eurDelta: number | null;
+      startEur: number | null;
+      endEur: number | null;
+      isPositive: boolean;
+    };
 
 interface HeroHeaderProps {
   mode: DisplayMode;
@@ -26,9 +39,9 @@ interface HeroHeaderProps {
   periodDeltaEur: number | null;
   totalGainEur: number | null;
   totalGainPct: number | null;
-  fundLatestNav: number | null;
   fundCategory: string | null;
-  scrub: ScrubState | null;
+  fundWeightRatio: number | null;
+  scrub: ScrubSelection | null;
 }
 
 const RANGE_LABELS: Record<TimeRange, string> = {
@@ -52,27 +65,67 @@ export function HeroHeader({
   periodDeltaEur,
   totalGainEur,
   totalGainPct,
-  fundLatestNav,
   fundCategory,
+  fundWeightRatio,
   scrub,
 }: HeroHeaderProps) {
   const showEurMode = mode === "eur" && hasRealPositions && totalValueEur !== null;
+  const dailyClass = dailyReturnPct > 0.0005 ? "pos" : dailyReturnPct < -0.0005 ? "neg" : "";
+
+  if (scrub && scrub.kind === "range") {
+    const colorClass = scrub.isPositive ? "is-pos" : "is-neg";
+    const inlineClass = scrub.isPositive ? "pos" : "neg";
+    const showRangeEur = showEurMode && scrub.eurDelta !== null;
+
+    return (
+      <section className="hero-section">
+        <div className="hero-value-row">
+          <div className={`hero-primary num ${colorClass}`}>
+            {showRangeEur && scrub.eurDelta !== null
+              ? formatEurES(scrub.eurDelta, { withSign: true, decimals: 2 })
+              : formatPercentES(scrub.returnPct)}
+          </div>
+        </div>
+        <div className="hero-meta-row">
+          <div className="hero-subline num">
+            {showRangeEur ? (
+              <>
+                <span className={`hero-delta-inline ${inlineClass}`}>
+                  {formatPercentES(scrub.returnPct)}
+                </span>
+                <span>
+                  · {formatShortDateES(scrub.startDate)} → {formatShortDateES(scrub.endDate)}
+                </span>
+              </>
+            ) : (
+              <span>
+                {formatFullDateES(scrub.startDate)} → {formatFullDateES(scrub.endDate)}
+              </span>
+            )}
+          </div>
+          {showRangeEur && scrub.endEur !== null ? (
+            <div className="pill-1d num">
+              <span>Final</span>
+              <span style={{ color: "var(--text-primary)" }}>{formatEurES(scrub.endEur, { decimals: 0 })}</span>
+            </div>
+          ) : (
+            <div className="pill-1d num">
+              <span>Rango</span>
+            </div>
+          )}
+        </div>
+      </section>
+    );
+  }
+
   const activeReturn = scrub ? scrub.returnPct : periodReturnPct;
   const isPos = activeReturn > 0.0005;
   const isNeg = activeReturn < -0.0005;
   const colorClass = isPos ? "is-pos" : isNeg ? "is-neg" : "is-neutral";
-  const dailyClass = dailyReturnPct > 0.0005 ? "pos" : dailyReturnPct < -0.0005 ? "neg" : "";
 
-  const displayPrimary = (() => {
-    if (showEurMode) {
-      const eur = scrub?.eurValue ?? totalValueEur;
-      return formatEurES(eur, { decimals: 2 });
-    }
-    if (isFundSelected && scrub?.navValue !== null && scrub?.navValue !== undefined) {
-      return formatPercentES(activeReturn);
-    }
-    return formatPercentES(activeReturn);
-  })();
+  const displayPrimary = showEurMode
+    ? formatEurES(scrub?.eurValue ?? totalValueEur, { decimals: 2 })
+    : formatPercentES(activeReturn);
 
   const subline = (() => {
     if (scrub) {
@@ -86,52 +139,35 @@ export function HeroHeader({
           </>
         );
       }
-      if (isFundSelected && scrub.navValue !== null) {
-        return (
-          <>
-            <span className="num">{formatEurES(scrub.navValue, { decimals: 2 })}</span>
-            <span>· {formatFullDateES(scrub.date)}</span>
-          </>
-        );
-      }
       return <span>{formatFullDateES(scrub.date)}</span>;
     }
 
-    if (showEurMode) {
-      if (!isFundSelected && totalGainEur !== null && totalGainPct !== null) {
-        const gClass = totalGainEur >= 0 ? "pos" : "neg";
-        return (
-          <>
-            <span className={`hero-delta-inline num ${gClass}`}>
-              {formatEurES(totalGainEur, { withSign: true, decimals: 0 })} ({formatPercentES(totalGainPct)})
-            </span>
-            <span>total</span>
-          </>
-        );
-      }
-      if (periodDeltaEur !== null) {
-        const dClass = periodDeltaEur >= 0 ? "pos" : "neg";
-        return (
-          <>
-            <span className={`hero-delta-inline num ${dClass}`}>
-              {formatEurES(periodDeltaEur, { withSign: true, decimals: 0 })} ({formatPercentES(periodReturnPct)})
-            </span>
-            <span>{RANGE_LABELS[range]}</span>
-          </>
-        );
-      }
+    if (showEurMode && periodDeltaEur !== null) {
+      const dClass = periodDeltaEur >= 0 ? "pos" : "neg";
+      const totalTitle =
+        !isFundSelected && totalGainEur !== null && totalGainPct !== null
+          ? `Total frente a aportado: ${formatEurES(totalGainEur, { withSign: true, decimals: 0 })} (${formatPercentES(totalGainPct)})`
+          : undefined;
+      return (
+        <span title={totalTitle} style={{ display: "inline-flex", alignItems: "center", gap: "6px" }}>
+          <span className={`hero-delta-inline num ${dClass}`}>
+            {formatEurES(periodDeltaEur, { withSign: true, decimals: 0 })} ({formatPercentES(periodReturnPct)})
+          </span>
+          <span>{RANGE_LABELS[range]}</span>
+        </span>
+      );
     }
 
-    if (isFundSelected && fundLatestNav !== null) {
+    if (isFundSelected && fundWeightRatio !== null) {
       return (
         <>
-          <span className="num">{formatEurES(fundLatestNav, { decimals: 2 })}</span>
-          <span>· {fundCategory ?? RANGE_LABELS[range]}</span>
+          <span className="num">Peso {formatWeightES(fundWeightRatio, 1)}</span>
+          {fundCategory && <span>· {fundCategory}</span>}
         </>
       );
     }
 
-    return <span>{RANGE_LABELS[range]} · NAV {formatShortDateES(lastNavDate)}</span>;
+    return <span>{RANGE_LABELS[range]} · {formatShortDateES(lastNavDate)}</span>;
   })();
 
   return (

@@ -2,7 +2,7 @@ import { FUND_CATALOG } from "./funds.ts";
 
 export type TimeRange = "1S" | "1M" | "3M" | "YTD" | "1A" | "3A";
 export type DisplayMode = "percent" | "eur";
-export type WindowMode = "desktop_pinned" | "always_on_top";
+export type WindowMode = "normal" | "always_on_top" | "desktop_pinned";
 
 export const TIME_RANGES: readonly TimeRange[] = ["1S", "1M", "3M", "YTD", "1A", "3A"];
 export const DEFAULT_DRIVE_FOLDER_ID = "1KUNz_tJOzgFGZ9WaGw9mleyukMwCx789";
@@ -44,7 +44,7 @@ export const DEFAULT_PORTFOLIO_CONFIG: PortfolioConfigV1 = {
     defaultMode: "percent",
     defaultRange: "YTD",
     backgroundOpacity: 1.0,
-    windowMode: "desktop_pinned",
+    windowMode: "normal",
     lockedPosition: false,
   },
   contributions: {
@@ -113,7 +113,11 @@ export function validatePortfolioConfig(input: unknown): ValidationResult {
     if (!isFiniteNumber(display.backgroundOpacity) || display.backgroundOpacity < 0.65 || display.backgroundOpacity > 1.0) {
       errors.push("display.backgroundOpacity debe estar entre 0.65 y 1.0.");
     }
-    if (display.windowMode !== "desktop_pinned" && display.windowMode !== "always_on_top") {
+    if (
+      display.windowMode !== "normal" &&
+      display.windowMode !== "desktop_pinned" &&
+      display.windowMode !== "always_on_top"
+    ) {
       errors.push("display.windowMode inválido.");
     }
     if (typeof display.lockedPosition !== "boolean") {

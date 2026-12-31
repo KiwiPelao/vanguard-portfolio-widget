@@ -2,6 +2,8 @@ import { useState } from "react";
 import {
   DEFAULT_DRIVE_FOLDER_ID,
   TIME_RANGES,
+  distributeSharesByWeights,
+  formatEurES,
   formatFullDateES,
   getFundByIsin,
   normalizeWeights,
@@ -16,6 +18,7 @@ type TabId = "positions" | "appearance" | "drive";
 
 interface SettingsSheetProps {
   config: PortfolioConfigV1;
+  latestNavByIsin: Record<string, number>;
   driveStatus: DriveSyncStatus;
   autostart: boolean;
   isTauri: boolean;
@@ -29,6 +32,7 @@ interface SettingsSheetProps {
 
 export function SettingsSheet({
   config,
+  latestNavByIsin,
   driveStatus,
   autostart,
   isTauri,
@@ -46,60 +50,96 @@ export function SettingsSheet({
     contributions: { ...config.contributions },
     funds: config.funds.map((f) => ({ ...f })),
   }));
+  const [autoDistribute, setAutoDistribute] = useState(true);
   const [clientId, setClientId] = useState(driveStatus.clientId);
   const [folderId, setFolderId] = useState(driveStatus.folderId || DEFAULT_DRIVE_FOLDER_ID);
   const [saving, setSaving] = useState(false);
   const [driveBusy, setDriveBusy] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
 
+  const hadSharesInitially = config.funds.some((f) => f.shares > 0);
   const weightSumPct = draft.funds.reduce((acc, f) => acc + f.targetWeight * 100, 0);
   const weightsValid = Math.abs(weightSumPct - 100) <= 0.1;
+
+  const handleCapitalChange = (rawVal: string) => {
+    const val = Number.parseFloat(rawVal.replace(",", "."));
+    const total = Number.isFinite(val) && val >= 0 ? val : 0;
+    setDraft((prev) => {
+      const nextFunds = autoDistribute
+        ? distributeSharesByWeights(total, prev.funds, latestNavByIsin)
+        : prev.funds;
+      const shouldSwitchToEur = !hadSharesInitially && total > 0 && autoDistribute;
+      return {
+        ...prev,
+        contributions: { totalContributedEur: total },
+        display: shouldSwitchToEur ? { ...prev.display, defaultMode: "eur" } : prev.display,
+        funds: nextFunds,
+      };
+    });
+  };
 
   const updateFundField = (idx: number, field: "targetWeight" | "shares", rawVal: string) => {
     const num = Number.parseFloat(rawVal.replace(",", "."));
     const safe = Number.isFinite(num) && num >= 0 ? num : 0;
-    setDraft((prev) => ({
-      ...prev,
-      funds: prev.funds.map((f, i) =>
-        i === idx
-          ? {
-              ...f,
-              [field]: field === "targetWeight" ? safe / 100 : safe,
-            }
-          : f,
-      ),
-    }));
+
+    if (field === "shares") {
+      setAutoDistribute(false);
+      setDraft((prev) => ({
+        ...prev,
+        funds: prev.funds.map((f, i) => (i === idx ? { ...f, shares: safe } : f)),
+      }));
+      return;
+    }
+
+    setDraft((prev) => {
+      const updatedWeights = prev.funds.map((f, i) =>
+        i === idx ? { ...f, targetWeight: safe / 100 } : f,
+      );
+      const nextFunds =
+        autoDistribute && prev.contributions.totalContributedEur > 0
+          ? distributeSharesByWeights(
+              prev.contributions.totalContributedEur,
+              updatedWeights,
+              latestNavByIsin,
+            )
+          : updatedWeights;
+      return { ...prev, funds: nextFunds };
+    });
+  };
+
+  const handleDistributeNow = () => {
+    setAutoDistribute(true);
+    setDraft((prev) => {
+      const total = prev.contributions.totalContributedEur;
+      const normalized = normalizeWeights(prev.funds);
+      return {
+        ...prev,
+        display: total > 0 ? { ...prev.display, defaultMode: "eur" } : prev.display,
+        funds: distributeSharesByWeights(total, normalized, latestNavByIsin),
+      };
+    });
+    setNotice("Participaciones distribuidas según los pesos objetivo.");
   };
 
   const handleNormalize = () => {
-    setDraft((prev) => ({
-      ...prev,
-      funds: normalizeWeights(prev.funds),
-    }));
-  };
-
-  const handleLoadDemo = () => {
-    // Realistic sample holdings (~25.000 € invested, split near 44/27/11/10/8)
-    const demoShares: Record<string, number> = {
-      IE00BFPM9V94: 18.0,
-      IE00BFPM9L96: 22.8,
-      IE00BFPM9J74: 11.0,
-      IE00BFRTDD83: 7.0,
-      IE00BFPM9P35: 6.2,
-    };
-    setDraft((prev) => ({
-      ...prev,
-      contributions: { totalContributedEur: 22500 },
-      display: { ...prev.display, defaultMode: "eur" },
-      funds: prev.funds.map((f) => ({
-        ...f,
-        shares: demoShares[f.isin] ?? 0,
-      })),
-    }));
-    setNotice("Ejemplo cargado (~25.000 €). Pulsa Guardar para verlo en el widget.");
+    setDraft((prev) => {
+      const normalized = normalizeWeights(prev.funds);
+      return {
+        ...prev,
+        funds:
+          autoDistribute && prev.contributions.totalContributedEur > 0
+            ? distributeSharesByWeights(
+                prev.contributions.totalContributedEur,
+                normalized,
+                latestNavByIsin,
+              )
+            : normalized,
+      };
+    });
   };
 
   const handleClearPositions = () => {
+    setAutoDistribute(true);
     setDraft((prev) => ({
       ...prev,
       contributions: { totalContributedEur: 0 },
@@ -113,9 +153,26 @@ export function SettingsSheet({
     if (!weightsValid) return;
     setSaving(true);
     try {
+      const normalized = normalizeWeights(draft.funds);
+      const finalFunds =
+        autoDistribute && draft.contributions.totalContributedEur > 0
+          ? distributeSharesByWeights(
+              draft.contributions.totalContributedEur,
+              normalized,
+              latestNavByIsin,
+            )
+          : normalized;
+      const hasShares = finalFunds.some((f) => f.shares > 0);
       await onSaveConfig({
         ...draft,
-        funds: normalizeWeights(draft.funds),
+        display: {
+          ...draft.display,
+          defaultMode:
+            !hadSharesInitially && hasShares && draft.contributions.totalContributedEur > 0
+              ? "eur"
+              : draft.display.defaultMode,
+        },
+        funds: finalFunds,
       });
       onClose();
     } finally {
@@ -197,7 +254,9 @@ export function SettingsSheet({
               <div className="field-group">
                 <label className="field-label" htmlFor="total-contributed">
                   <span>Capital total aportado (€)</span>
-                  <span style={{ color: "var(--text-tertiary)" }}>Opcional</span>
+                  <span style={{ color: autoDistribute ? "var(--apple-green)" : "var(--text-tertiary)", fontSize: "10px" }}>
+                    {autoDistribute ? "Reparto automático" : "Edición manual"}
+                  </span>
                 </label>
                 <input
                   id="total-contributed"
@@ -206,22 +265,17 @@ export function SettingsSheet({
                   step="any"
                   className="field-input num"
                   value={draft.contributions.totalContributedEur || ""}
-                  placeholder="0"
-                  onChange={(e) => {
-                    const val = Number.parseFloat(e.target.value);
-                    setDraft((prev) => ({
-                      ...prev,
-                      contributions: {
-                        totalContributedEur: Number.isFinite(val) && val >= 0 ? val : 0,
-                      },
-                    }));
-                  }}
+                  placeholder="Ej. 25000"
+                  onChange={(e) => handleCapitalChange(e.target.value)}
                 />
+                <div className="control-row-hint">
+                  Al introducir el capital total, las participaciones se calculan según el peso de cada fondo.
+                </div>
               </div>
 
               <div>
                 <div className="field-label" style={{ marginBottom: "6px" }}>
-                  <span>Participaciones y peso objetivo</span>
+                  <span>Distribución de la cartera</span>
                   <span className={`validation-badge num ${weightsValid ? "ok" : "err"}`}>
                     {weightSumPct.toFixed(1).replace(".", ",")}%
                   </span>
@@ -230,16 +284,19 @@ export function SettingsSheet({
                 <div className="holding-cols-head">
                   <span>Fondo</span>
                   <span>Peso %</span>
+                  <span>Posición €</span>
                   <span>Particip.</span>
                 </div>
 
                 {draft.funds.map((f, idx) => {
                   const def = getFundByIsin(f.isin);
+                  const nav = latestNavByIsin[f.isin] ?? 0;
+                  const positionEur = f.shares * nav;
                   return (
                     <div key={f.isin} className="holding-edit-row">
                       <div style={{ minWidth: 0 }}>
                         <div className="name">{def?.shortName ?? f.isin}</div>
-                        <div className="mini-label">{f.isin}</div>
+                        <div className="mini-label">{def?.category ?? f.isin}</div>
                       </div>
                       <input
                         type="number"
@@ -251,13 +308,16 @@ export function SettingsSheet({
                         value={Number((f.targetWeight * 100).toFixed(2))}
                         onChange={(e) => updateFundField(idx, "targetWeight", e.target.value)}
                       />
+                      <span className="holding-pos-eur num">
+                        {positionEur > 0 ? formatEurES(positionEur, { decimals: 0 }) : "—"}
+                      </span>
                       <input
                         type="number"
                         min="0"
                         step="any"
                         className="field-input compact num"
                         aria-label={`Participaciones ${def?.shortName ?? f.isin}`}
-                        value={f.shares === 0 ? "" : f.shares}
+                        value={f.shares === 0 ? "" : Number(f.shares.toFixed(4))}
                         placeholder="0"
                         onChange={(e) => updateFundField(idx, "shares", e.target.value)}
                       />
@@ -272,8 +332,13 @@ export function SettingsSheet({
                     Normalizar a 100%
                   </button>
                 )}
-                <button type="button" className="btn-secondary" onClick={handleLoadDemo}>
-                  Probar demo €
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  disabled={draft.contributions.totalContributedEur <= 0}
+                  onClick={handleDistributeNow}
+                >
+                  Distribuir por pesos
                 </button>
                 <button type="button" className="btn-secondary" onClick={handleClearPositions}>
                   Limpiar €
@@ -364,13 +429,14 @@ export function SettingsSheet({
               <div className="control-row">
                 <div>
                   <div className="control-row-label">Modo de ventana</div>
-                  <div className="control-row-hint">Solo aplica en Windows 11</div>
+                  <div className="control-row-hint">Normal permite Alt+Tab y barra de tareas</div>
                 </div>
                 <div className="segmented-mini">
                   {(
                     [
-                      { id: "desktop_pinned", label: "Escritorio" },
+                      { id: "normal", label: "Normal" },
                       { id: "always_on_top", label: "Encima" },
+                      { id: "desktop_pinned", label: "Fondo" },
                     ] as Array<{ id: WindowMode; label: string }>
                   ).map((opt) => (
                     <button

@@ -22,7 +22,7 @@ pub fn run() {
                 .unwrap_or_else(|_| std::env::temp_dir().join("vanguard-portfolio-widget"));
             let storage = LocalStorage::new(app_data_dir);
             let cfg = storage.load_config();
-            let pinned = cfg.display.window_mode != "always_on_top";
+            let window_mode = cfg.display.window_mode.clone();
 
             if let Some(win) = app.get_webview_window("main") {
                 if let Some(geo) = storage.load_window_geometry() {
@@ -31,7 +31,7 @@ pub fn run() {
                         let _ = win.set_size(PhysicalSize::new(geo.width, geo.height));
                     }
                 }
-                win_desktop::setup_tool_window(&win, pinned);
+                win_desktop::setup_tool_window(&win, &window_mode);
 
                 // Persist window geometry when moved or resized
                 let geo_storage = storage.clone();
@@ -67,6 +67,7 @@ pub fn run() {
             commands::disconnect_drive,
             commands::set_window_mode,
             commands::set_locked_position,
+            commands::close_widget,
         ])
         .run(tauri::generate_context!())
         .expect("error al iniciar Vanguard Portfolio Widget");
