@@ -1,10 +1,9 @@
 import {
-  cloneDefaultConfig,
-  DEFAULT_DRIVE_FOLDER_ID,
-  FUND_CATALOG,
-  validatePortfolioConfig,
+  cloneDefaultConfigV2,
+  migrateConfigToV2,
+  validatePortfolioConfigV2,
   type NavSeriesMap,
-  type PortfolioConfigV1,
+  type PortfolioConfigV2,
   type WindowMode,
 } from "@portfolio/core";
 import liveSnapshot from "../data/liveSnapshot.json";
@@ -13,11 +12,32 @@ export interface DriveSyncStatus {
   connected: boolean;
   email: string | null;
   clientId: string;
-  folderId: string;
+  hasClientSecret: boolean;
+  hasEmbeddedOauth: boolean;
+  storageMode: "appDataFolder";
   fileId: string | null;
   lastSyncedAt: string | null;
   state: "idle" | "syncing" | "synced" | "error";
   message: string | null;
+}
+
+export interface YahooSearchHit {
+  symbol: string;
+  name: string;
+  shortName: string;
+  quoteType: string;
+  exchange: string;
+}
+
+export interface AssetQuoteMeta {
+  symbol: string;
+  name: string;
+  shortName: string;
+  currency: string;
+  exchange: string;
+  instrumentType: string;
+  latestPriceNative: number;
+  latestPriceEur: number;
 }
 
 export interface NavFetchResult {
@@ -44,14 +64,18 @@ export interface UpdateProgress {
 
 export interface PlatformBridge {
   readonly isTauri: boolean;
-  fetchNavHistory(forceRefresh?: boolean): Promise<NavFetchResult>;
-  loadConfig(): Promise<PortfolioConfigV1>;
-  saveConfig(config: PortfolioConfigV1): Promise<PortfolioConfigV1>;
+  fetchNavHistory(forceRefresh?: boolean, config?: PortfolioConfigV2): Promise<NavFetchResult>;
+  searchAssets(query: string): Promise<YahooSearchHit[]>;
+  resolveAssetQuote(symbol: string): Promise<AssetQuoteMeta>;
+  loadConfig(): Promise<PortfolioConfigV2>;
+  saveConfig(config: PortfolioConfigV2): Promise<PortfolioConfigV2>;
+  exportConfigFile(config: PortfolioConfigV2): Promise<string>;
+  importConfigJson(rawJson: string): Promise<PortfolioConfigV2>;
   getDriveStatus(): Promise<DriveSyncStatus>;
-  connectDrive(clientId: string, folderId: string): Promise<DriveSyncStatus>;
+  connectDrive(clientId?: string, clientSecret?: string): Promise<DriveSyncStatus>;
   syncDriveNow(direction?: "auto" | "upload" | "download"): Promise<{
     status: DriveSyncStatus;
-    config: PortfolioConfigV1;
+    config: PortfolioConfigV2;
   }>;
   disconnectDrive(): Promise<DriveSyncStatus>;
   setWindowMode(mode: WindowMode): Promise<void>;
@@ -64,8 +88,9 @@ export interface PlatformBridge {
   downloadAndInstallUpdate(onProgress?: (progress: UpdateProgress) => void): Promise<void>;
 }
 
-const LOCAL_CONFIG_KEY = "vanguard_widget_config_v1";
-const LOCAL_DRIVE_META_KEY = "vanguard_widget_drive_meta_v1";
+const LOCAL_CONFIG_KEY_V2 = "vanguard_widget_config_v2";
+const LOCAL_CONFIG_KEY_V1 = "vanguard_widget_config_v1";
+const LOCAL_DRIVE_META_KEY = "vanguard_widget_drive_meta_v2";
 
 function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
@@ -89,13 +114,44 @@ function getSnapshotFallback(warning?: string): NavFetchResult {
   };
 }
 
-async function fetchYahooViaProxy(symbol: string, isin: string): Promise<{ isin: string; source: string; symbol: string; points: Array<{ date: string; nav: number }> }> {
-  const res = await fetch(`/api/yahoo/v8/finance/chart/${encodeURIComponent(symbol)}?range=5y&interval=1d`);
+function canUseLocalProxy(): boolean {
+  return (
+    typeof window !== "undefined" &&
+    (window.location.protocol === "http:" || window.location.protocol === "https:") &&
+    (window.location.hostname === "localhost" || window.location.hostname === "127.0.0.1")
+  );
+}
+
+function fxBaseCurrency(nativeCurrency: string): { fxCcy: string; scale: number } | null {
+  const c = nativeCurrency.trim();
+  if (c.toUpperCase() === "EUR") return null;
+  if (c === "GBp" || c === "GBX" || c === "gbp") return { fxCcy: "GBP", scale: 0.01 };
+  return { fxCcy: c.toUpperCase(), scale: 1.0 };
+}
+
+async function fetchYahooSeriesViaProxy(
+  id: string,
+  symbol: string,
+  range = "5y",
+): Promise<{
+  id: string;
+  symbol: string;
+  currency: string;
+  name: string;
+  shortName: string;
+  exchange: string;
+  instrumentType: string;
+  points: Array<{ date: string; nav: number }>;
+}> {
+  const res = await fetch(
+    `/api/yahoo/v8/finance/chart/${encodeURIComponent(symbol)}?range=${range}&interval=1d`,
+  );
   if (!res.ok) {
     throw new Error(`HTTP ${res.status} para ${symbol}`);
   }
   const payload = await res.json();
   const result = payload?.chart?.result?.[0];
+  const meta = result?.meta ?? {};
   const timestamps: number[] = result?.timestamp ?? [];
   const closes: Array<number | null> = result?.indicators?.quote?.[0]?.close ?? [];
   const byDate = new Map<string, number>();
@@ -116,7 +172,37 @@ async function fetchYahooViaProxy(symbol: string, isin: string): Promise<{ isin:
   if (points.length === 0) {
     throw new Error(`Sin datos NAV en respuesta para ${symbol}`);
   }
-  return { isin, source: "yahoo", symbol, points };
+  const currency = typeof meta.currency === "string" ? meta.currency : "EUR";
+  const longName = typeof meta.longName === "string" ? meta.longName.trim() : "";
+  const shortName = typeof meta.shortName === "string" ? meta.shortName.trim() : "";
+  const name = longName || shortName || symbol;
+  return {
+    id,
+    symbol: typeof meta.symbol === "string" ? meta.symbol : symbol,
+    currency,
+    name,
+    shortName: shortName && shortName !== symbol ? shortName : name.slice(0, 24),
+    exchange: typeof meta.exchangeName === "string" ? meta.exchangeName : "",
+    instrumentType: typeof meta.instrumentType === "string" ? meta.instrumentType : "ASSET",
+    points,
+  };
+}
+
+function convertPointsToEur(
+  points: Array<{ date: string; nav: number }>,
+  scale: number,
+  fxPoints: Array<{ date: string; nav: number }>,
+): Array<{ date: string; nav: number }> {
+  if (fxPoints.length === 0) return points;
+  let fxIdx = 0;
+  let currentRate = fxPoints[0]!.nav;
+  return points.map((pt) => {
+    while (fxIdx < fxPoints.length && fxPoints[fxIdx]!.date <= pt.date) {
+      currentRate = fxPoints[fxIdx]!.nav;
+      fxIdx++;
+    }
+    return { date: pt.date, nav: Number((pt.nav * scale * currentRate).toFixed(4)) };
+  });
 }
 
 function createTauriBridge(): PlatformBridge {
@@ -136,26 +222,42 @@ function createTauriBridge(): PlatformBridge {
     async fetchNavHistory(forceRefresh = false) {
       return tauriInvoke<NavFetchResult>("fetch_nav_history", { forceRefresh });
     },
+    async searchAssets(query) {
+      return tauriInvoke<YahooSearchHit[]>("search_assets", { query });
+    },
+    async resolveAssetQuote(symbol) {
+      return tauriInvoke<AssetQuoteMeta>("resolve_asset_quote", { symbol });
+    },
     async loadConfig() {
-      const cfg = await tauriInvoke<PortfolioConfigV1>("load_config");
-      const check = validatePortfolioConfig(cfg);
-      return check.valid && check.normalized ? check.normalized : cloneDefaultConfig();
+      const raw = await tauriInvoke<unknown>("load_config");
+      const check = validatePortfolioConfigV2(raw);
+      return check.valid && check.normalized ? check.normalized : migrateConfigToV2(raw);
     },
     async saveConfig(config) {
-      const withTime: PortfolioConfigV1 = {
+      const withTime: PortfolioConfigV2 = {
         ...config,
+        schemaVersion: 2,
         updatedAt: new Date().toISOString(),
       };
-      return tauriInvoke<PortfolioConfigV1>("save_config", { config: withTime });
+      return tauriInvoke<PortfolioConfigV2>("save_config", { config: withTime });
+    },
+    async exportConfigFile() {
+      return tauriInvoke<string>("export_config_file");
+    },
+    async importConfigJson(rawJson) {
+      return tauriInvoke<PortfolioConfigV2>("import_config_json", { rawJson });
     },
     async getDriveStatus() {
       return tauriInvoke<DriveSyncStatus>("get_drive_status");
     },
-    async connectDrive(clientId, folderId) {
-      return tauriInvoke<DriveSyncStatus>("connect_drive", { clientId, folderId });
+    async connectDrive(clientId, clientSecret) {
+      return tauriInvoke<DriveSyncStatus>("connect_drive", {
+        clientId: clientId?.trim() || null,
+        clientSecret: clientSecret?.trim() || null,
+      });
     },
     async syncDriveNow(direction = "auto") {
-      return tauriInvoke<{ status: DriveSyncStatus; config: PortfolioConfigV1 }>("sync_drive_now", {
+      return tauriInvoke<{ status: DriveSyncStatus; config: PortfolioConfigV2 }>("sync_drive_now", {
         direction,
       });
     },
@@ -281,17 +383,19 @@ function createBrowserBridge(): PlatformBridge {
       const raw = localStorage.getItem(LOCAL_DRIVE_META_KEY);
       if (raw) return JSON.parse(raw) as DriveSyncStatus;
     } catch {
-      // ignore storage parse error
+      // ignore storage error
     }
     return {
       connected: false,
       email: null,
       clientId: "",
-      folderId: DEFAULT_DRIVE_FOLDER_ID,
-      fileId: "1SVSJlR_Cs7zYgJ17KNEGHTiTACqGzns0",
+      hasClientSecret: false,
+      hasEmbeddedOauth: false,
+      storageMode: "appDataFolder",
+      fileId: null,
       lastSyncedAt: null,
       state: "idle",
-      message: "Modo vista previa: la conexión OAuth se ejecuta en la app nativa Windows 11.",
+      message: "Modo vista previa: la conexión Google appDataFolder se ejecuta en Windows 11 y Android.",
     };
   };
 
@@ -305,24 +409,56 @@ function createBrowserBridge(): PlatformBridge {
 
   return {
     isTauri: false,
-    async fetchNavHistory(_forceRefresh = false) {
-      // In standalone file:// preview or hosted preview without proxy, avoid noisy failed fetches.
-      const canUseProxy =
-        typeof window !== "undefined" &&
-        (window.location.protocol === "http:" || window.location.protocol === "https:") &&
-        (window.location.hostname === "localhost" || window.location.hostname === "127.0.0.1");
-
-      if (!canUseProxy) {
+    async fetchNavHistory(_forceRefresh = false, config?: PortfolioConfigV2) {
+      if (!canUseLocalProxy()) {
         return getSnapshotFallback();
+      }
+      const cfg = config ?? (await this.loadConfig());
+      const uniqueSpecs = new Map<string, { id: string; symbol: string }>();
+      for (const p of cfg.portfolios) {
+        for (const f of p.funds) {
+          if (!uniqueSpecs.has(f.id)) {
+            uniqueSpecs.set(f.id, { id: f.id, symbol: f.symbol });
+          }
+        }
       }
 
       try {
-        const results = await Promise.all(
-          FUND_CATALOG.map((fund) => fetchYahooViaProxy(fund.yahooSymbol, fund.isin)),
+        const fetched = await Promise.all(
+          Array.from(uniqueSpecs.values()).map((s) => fetchYahooSeriesViaProxy(s.id, s.symbol)),
         );
+        const neededFx = new Set<string>();
+        for (const item of fetched) {
+          const fx = fxBaseCurrency(item.currency);
+          if (fx) neededFx.add(fx.fxCcy);
+        }
+        const fxMap = new Map<string, Array<{ date: string; nav: number }>>();
+        await Promise.all(
+          Array.from(neededFx).map(async (ccy) => {
+            try {
+              const pair = `${ccy}EUR=X`;
+              const fxRes = await fetchYahooSeriesViaProxy(pair, pair);
+              fxMap.set(ccy, fxRes.points);
+            } catch {
+              // ignore fx error in preview
+            }
+          }),
+        );
+
         const series: NavSeriesMap = {};
-        for (const r of results) {
-          series[r.isin] = r;
+        for (const item of fetched) {
+          const fx = fxBaseCurrency(item.currency);
+          const pts =
+            fx && fxMap.has(fx.fxCcy)
+              ? convertPointsToEur(item.points, fx.scale, fxMap.get(fx.fxCcy)!)
+              : item.points;
+          series[item.id] = {
+            isin: item.id,
+            source: "yahoo",
+            symbol: item.symbol,
+            nativeCurrency: item.currency,
+            points: pts,
+          };
         }
         return {
           series,
@@ -334,44 +470,147 @@ function createBrowserBridge(): PlatformBridge {
         return getSnapshotFallback("Usando snapshot NAV real embebido (proxy local no disponible).");
       }
     },
+    async searchAssets(query) {
+      const trimmed = query.trim();
+      if (trimmed.length < 2 || !canUseLocalProxy()) return [];
+      const res = await fetch(
+        `/api/yahoo/v1/finance/search?q=${encodeURIComponent(trimmed)}&quotesCount=8&newsCount=0`,
+      );
+      if (!res.ok) throw new Error(`HTTP ${res.status} buscando activos`);
+      const payload = (await res.json()) as {
+        quotes?: Array<{
+          symbol?: string;
+          shortname?: string;
+          longname?: string;
+          quoteType?: string;
+          exchDisp?: string;
+          exchange?: string;
+        }>;
+      };
+      return (payload.quotes ?? [])
+        .filter(
+          (q) =>
+            typeof q.symbol === "string" &&
+            q.symbol.trim().length > 0 &&
+            ["MUTUALFUND", "ETF", "EQUITY", "INDEX", ""].includes(
+              (q.quoteType ?? "").toUpperCase(),
+            ),
+        )
+        .map((q) => {
+          const symbol = q.symbol!.trim();
+          const name = (q.longname ?? q.shortname ?? symbol).trim();
+          const shortName =
+            q.shortname && q.shortname !== symbol ? q.shortname.trim() : name.slice(0, 24);
+          return {
+            symbol,
+            name,
+            shortName,
+            quoteType: (q.quoteType ?? "ASSET").toUpperCase(),
+            exchange: (q.exchDisp ?? q.exchange ?? "").trim(),
+          };
+        });
+    },
+    async resolveAssetQuote(symbol) {
+      if (!canUseLocalProxy()) {
+        throw new Error("El buscador en vivo requiere conexión a Yahoo Finance.");
+      }
+      const data = await fetchYahooSeriesViaProxy(symbol, symbol, "5d");
+      const latestNative = data.points[data.points.length - 1]?.nav ?? 0;
+      let latestEur = latestNative;
+      const fx = fxBaseCurrency(data.currency);
+      if (fx) {
+        try {
+          const fxRes = await fetchYahooSeriesViaProxy(`${fx.fxCcy}EUR=X`, `${fx.fxCcy}EUR=X`, "5d");
+          const rate = fxRes.points[fxRes.points.length - 1]?.nav ?? 1;
+          latestEur = Number((latestNative * fx.scale * rate).toFixed(4));
+        } catch {
+          latestEur = latestNative;
+        }
+      }
+      return {
+        symbol: data.symbol,
+        name: data.name,
+        shortName: data.shortName,
+        currency: data.currency,
+        exchange: data.exchange,
+        instrumentType: data.instrumentType,
+        latestPriceNative: latestNative,
+        latestPriceEur: latestEur,
+      };
+    },
     async loadConfig() {
       try {
-        const raw = localStorage.getItem(LOCAL_CONFIG_KEY);
-        if (raw) {
-          const parsed = JSON.parse(raw);
-          const check = validatePortfolioConfig(parsed);
-          if (check.valid && check.normalized) return check.normalized;
+        const rawV2 = localStorage.getItem(LOCAL_CONFIG_KEY_V2);
+        if (rawV2) {
+          const parsed = JSON.parse(rawV2);
+          return migrateConfigToV2(parsed);
+        }
+        const rawV1 = localStorage.getItem(LOCAL_CONFIG_KEY_V1);
+        if (rawV1) {
+          const migrated = migrateConfigToV2(JSON.parse(rawV1));
+          localStorage.setItem(LOCAL_CONFIG_KEY_V2, JSON.stringify(migrated));
+          return migrated;
         }
       } catch {
         // ignore storage errors
       }
-      return cloneDefaultConfig();
+      return cloneDefaultConfigV2();
     },
     async saveConfig(config) {
-      const updated: PortfolioConfigV1 = {
+      const updated: PortfolioConfigV2 = {
         ...config,
+        schemaVersion: 2,
         updatedAt: new Date().toISOString(),
       };
       try {
-        localStorage.setItem(LOCAL_CONFIG_KEY, JSON.stringify(updated));
+        localStorage.setItem(LOCAL_CONFIG_KEY_V2, JSON.stringify(updated));
       } catch {
         // ignore storage errors
       }
       return updated;
     },
+    async exportConfigFile(config) {
+      const dateTag = new Date().toISOString().slice(0, 10);
+      const filename = `vanguard-portfolio-backup-${dateTag}.json`;
+      const blob = new Blob([JSON.stringify(config, null, 2)], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      return filename;
+    },
+    async importConfigJson(rawJson) {
+      const parsed = JSON.parse(rawJson);
+      const check = validatePortfolioConfigV2(parsed);
+      if (!check.valid || !check.normalized) {
+        throw new Error(check.errors[0] ?? "Archivo JSON de cartera inválido.");
+      }
+      const next: PortfolioConfigV2 = {
+        ...check.normalized,
+        updatedAt: new Date().toISOString(),
+      };
+      localStorage.setItem(LOCAL_CONFIG_KEY_V2, JSON.stringify(next));
+      return next;
+    },
     async getDriveStatus() {
       return readDriveMeta();
     },
-    async connectDrive(clientId, folderId) {
+    async connectDrive(clientId, clientSecret) {
       const next: DriveSyncStatus = {
         connected: false,
         email: null,
-        clientId,
-        folderId: folderId || DEFAULT_DRIVE_FOLDER_ID,
-        fileId: "1SVSJlR_Cs7zYgJ17KNEGHTiTACqGzns0",
+        clientId: clientId?.trim() ?? "",
+        hasClientSecret: Boolean(clientSecret?.trim()),
+        hasEmbeddedOauth: false,
+        storageMode: "appDataFolder",
+        fileId: null,
         lastSyncedAt: null,
         state: "idle",
-        message: "Configuración guardada. Autoriza Google Drive al instalar el widget en Windows 11.",
+        message: "Credenciales guardadas en vista previa. Inicia sesión desde la app nativa Windows 11 o Android.",
       };
       writeDriveMeta(next);
       return next;
@@ -386,8 +625,10 @@ function createBrowserBridge(): PlatformBridge {
         connected: false,
         email: null,
         clientId: "",
-        folderId: DEFAULT_DRIVE_FOLDER_ID,
-        fileId: "1SVSJlR_Cs7zYgJ17KNEGHTiTACqGzns0",
+        hasClientSecret: false,
+        hasEmbeddedOauth: false,
+        storageMode: "appDataFolder",
+        fileId: null,
         lastSyncedAt: null,
         state: "idle",
         message: "Desconectado.",

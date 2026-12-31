@@ -34,6 +34,19 @@ export default defineConfig({
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
           Accept: "application/json",
         },
+        configure: (proxy) => {
+          proxy.on("proxyReq", (proxyReq) => {
+            proxyReq.removeHeader("origin");
+            proxyReq.removeHeader("referer");
+            proxyReq.removeHeader("cookie");
+            proxyReq.removeHeader("sec-fetch-site");
+            proxyReq.removeHeader("sec-fetch-mode");
+            proxyReq.removeHeader("sec-fetch-dest");
+            proxyReq.removeHeader("sec-ch-ua");
+            proxyReq.removeHeader("sec-ch-ua-mobile");
+            proxyReq.removeHeader("sec-ch-ua-platform");
+          });
+        },
       },
       "/api/ft": {
         target: "https://markets.ft.com",

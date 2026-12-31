@@ -64,8 +64,12 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::fetch_nav_history,
+            commands::search_assets,
+            commands::resolve_asset_quote,
             commands::load_config,
             commands::save_config,
+            commands::export_config_file,
+            commands::import_config_json,
             commands::get_drive_status,
             commands::connect_drive,
             commands::sync_drive_now,

@@ -1,13 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  DEFAULT_DRIVE_FOLDER_ID,
-  cloneDefaultConfig,
+  cloneDefaultConfigV2,
   computePortfolioAnalytics,
   formatShortDateES,
   formatWeightES,
+  resolveEffectivePortfolio,
   type DisplayMode,
   type NavSeriesMap,
-  type PortfolioConfigV1,
+  type PortfolioConfigV2,
   type TimeRange,
 } from "@portfolio/core";
 import { AreaChart, type ChartDatum } from "./components/AreaChart.tsx";
@@ -28,7 +28,9 @@ const INITIAL_DRIVE: DriveSyncStatus = {
   connected: false,
   email: null,
   clientId: "",
-  folderId: DEFAULT_DRIVE_FOLDER_ID,
+  hasClientSecret: false,
+  hasEmbeddedOauth: false,
+  storageMode: "appDataFolder",
   fileId: null,
   lastSyncedAt: null,
   state: "idle",
@@ -37,12 +39,12 @@ const INITIAL_DRIVE: DriveSyncStatus = {
 
 export default function App() {
   const bridge = useMemo(() => getBridge(), []);
-  const [config, setConfig] = useState<PortfolioConfigV1>(() => cloneDefaultConfig());
+  const [config, setConfig] = useState<PortfolioConfigV2>(() => cloneDefaultConfigV2());
   const [seriesMap, setSeriesMap] = useState<NavSeriesMap | null>(null);
   const [dataOrigin, setDataOrigin] = useState<"live" | "cache" | "snapshot">("snapshot");
   const [range, setRange] = useState<TimeRange>("YTD");
   const [displayMode, setDisplayMode] = useState<DisplayMode>("percent");
-  const [selectedIsin, setSelectedIsin] = useState<string | null>(null);
+  const [selectedAssetId, setSelectedAssetId] = useState<string | null>(null);
   const [factsheetIsin, setFactsheetIsin] = useState<string | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsInitialTab, setSettingsInitialTab] = useState<SettingsTabId>("positions");
@@ -67,7 +69,7 @@ export default function App() {
     toastTimerRef.current = window.setTimeout(() => {
       setToast(null);
       toastTimerRef.current = null;
-    }, 2400);
+    }, 2600);
   }, []);
 
   const handleCheckUpdate = useCallback(
@@ -122,11 +124,11 @@ export default function App() {
   }, [bridge]);
 
   const loadMarketData = useCallback(
-    async (forceRefresh = false) => {
+    async (forceRefresh = false, targetConfig?: PortfolioConfigV2) => {
       setRefreshing(true);
       setError(null);
       try {
-        const res = await bridge.fetchNavHistory(forceRefresh);
+        const res = await bridge.fetchNavHistory(forceRefresh, targetConfig);
         setSeriesMap(res.series);
         setDataOrigin(res.origin);
       } catch (e) {
@@ -141,17 +143,19 @@ export default function App() {
   useEffect(() => {
     let mounted = true;
     (async () => {
+      let loadedConfig = cloneDefaultConfigV2();
       try {
-        const [loadedConfig, status, auto, version] = await Promise.all([
+        const [cfg, status, auto, version] = await Promise.all([
           bridge.loadConfig(),
           bridge.getDriveStatus(),
           bridge.getAutostart().catch(() => false),
           bridge.getAppVersion().catch(() => __APP_VERSION__),
         ]);
         if (!mounted) return;
-        setConfig(loadedConfig);
-        setRange(loadedConfig.display.defaultRange);
-        setDisplayMode(loadedConfig.display.defaultMode);
+        loadedConfig = cfg;
+        setConfig(cfg);
+        setRange(cfg.display.defaultRange);
+        setDisplayMode(cfg.display.defaultMode);
         setDriveStatus(status);
         setAutostart(auto);
         setAppVersion(version);
@@ -159,7 +163,7 @@ export default function App() {
         // Keep defaults
       }
       if (mounted) {
-        await loadMarketData(false);
+        await loadMarketData(false, loadedConfig);
       }
     })();
 
@@ -190,7 +194,7 @@ export default function App() {
       const { listen } = await import("@tauri-apps/api/event");
       unlisten = await Promise.all([
         listen("tray://refresh", () => {
-          void loadMarketData(true);
+          void loadMarketData(true, config);
         }),
         listen("tray://toggle-privacy", () => {
           setDisplayMode((prev) => (prev === "eur" ? "percent" : "eur"));
@@ -204,7 +208,7 @@ export default function App() {
           setSettingsOpen(true);
           void handleCheckUpdate(false);
         }),
-        listen<PortfolioConfigV1>("config://updated", (event) => {
+        listen<PortfolioConfigV2>("config://updated", (event) => {
           setConfig(event.payload);
         }),
       ]);
@@ -212,7 +216,12 @@ export default function App() {
     return () => {
       for (const fn of unlisten) fn();
     };
-  }, [bridge.isTauri, handleCheckUpdate, loadMarketData]);
+  }, [bridge.isTauri, config, handleCheckUpdate, loadMarketData]);
+
+  const effectivePortfolio = useMemo(
+    () => resolveEffectivePortfolio(config),
+    [config],
+  );
 
   const analytics = useMemo(() => {
     if (!seriesMap) return null;
@@ -224,19 +233,32 @@ export default function App() {
     }
   }, [seriesMap, config, range]);
 
-  const latestNavByIsin = useMemo(() => {
+  const latestNavById = useMemo(() => {
     const map: Record<string, number> = {};
+    if (seriesMap) {
+      for (const [k, s] of Object.entries(seriesMap)) {
+        const last = s.points[s.points.length - 1];
+        if (last) {
+          map[k] = last.nav;
+          if (s.symbol) map[s.symbol] = last.nav;
+        }
+      }
+    }
     if (analytics) {
       for (const f of analytics.funds) {
-        map[f.isin] = f.latestNav;
+        map[f.id] = f.latestNav;
+        map[f.symbol] = f.latestNav;
       }
     }
     return map;
-  }, [analytics]);
+  }, [analytics, seriesMap]);
 
   const selectedFund = useMemo(
-    () => (selectedIsin && analytics ? analytics.funds.find((f) => f.isin === selectedIsin) ?? null : null),
-    [analytics, selectedIsin],
+    () =>
+      selectedAssetId && analytics
+        ? analytics.funds.find((f) => f.id === selectedAssetId) ?? null
+        : null,
+    [analytics, selectedAssetId],
   );
 
   const chartPoints: ChartDatum[] = useMemo(() => {
@@ -260,25 +282,42 @@ export default function App() {
 
   const handleToggleMode = () => {
     if (displayMode === "percent" && !analytics?.hasRealPositions) {
+      setSettingsInitialTab("positions");
       setSettingsOpen(true);
       return;
     }
     setDisplayMode((prev) => (prev === "percent" ? "eur" : "percent"));
   };
 
-  const handleSelectFund = (isin: string) => {
+  const handleSelectFund = (id: string) => {
     setScrub(null);
-    setSelectedIsin((prev) => (prev === isin ? null : isin));
+    setSelectedAssetId((prev) => (prev === id ? null : id));
   };
 
-  const handleSaveConfig = async (next: PortfolioConfigV1) => {
+  const handleSelectPortfolio = async (portfolioId: string) => {
+    setScrub(null);
+    setSelectedAssetId(null);
+    const saved = await bridge.saveConfig({ ...config, activePortfolioId: portfolioId });
+    setConfig(saved);
+  };
+
+  const handleSaveConfig = async (next: PortfolioConfigV2) => {
     const saved = await bridge.saveConfig(next);
     setConfig(saved);
+    setSelectedAssetId(null);
     setRange(saved.display.defaultRange);
-    const hasShares = saved.funds.some((f) => f.shares > 0);
+    const eff = resolveEffectivePortfolio(saved);
+    const hasShares = eff.entry.funds.some((f) => f.shares > 0);
     setDisplayMode(saved.display.defaultMode === "eur" && hasShares ? "eur" : "percent");
     await bridge.setWindowMode(saved.display.windowMode);
     await bridge.setLockedPosition(saved.display.lockedPosition);
+
+    const anyMissing = saved.portfolios.some((p) =>
+      p.funds.some((f) => !seriesMap || (!seriesMap[f.id] && !seriesMap[f.symbol])),
+    );
+    if (anyMissing) {
+      await loadMarketData(true, saved);
+    }
   };
 
   const handleToggleWindowMode = async () => {
@@ -299,8 +338,8 @@ export default function App() {
     }
   };
 
-  const handleConnectDrive = async (clientId: string, folderId: string) => {
-    const st = await bridge.connectDrive(clientId, folderId);
+  const handleConnectDrive = async (clientId?: string, clientSecret?: string) => {
+    const st = await bridge.connectDrive(clientId, clientSecret);
     setDriveStatus(st);
   };
 
@@ -308,6 +347,7 @@ export default function App() {
     const res = await bridge.syncDriveNow(direction);
     setDriveStatus(res.status);
     setConfig(res.config);
+    await loadMarketData(false, res.config);
   };
 
   const handleDisconnectDrive = async () => {
@@ -320,8 +360,12 @@ export default function App() {
     setAutostart(enabled);
   };
 
-  const activeReturnPct = selectedFund ? selectedFund.periodReturnPct : (analytics?.periodReturnPct ?? 0);
-  const activeDailyPct = selectedFund ? selectedFund.dailyReturnPct : (analytics?.dailyReturnPct ?? 0);
+  const activeReturnPct = selectedFund
+    ? selectedFund.periodReturnPct
+    : (analytics?.periodReturnPct ?? 0);
+  const activeDailyPct = selectedFund
+    ? selectedFund.dailyReturnPct
+    : (analytics?.dailyReturnPct ?? 0);
   const isPositiveChart = scrub
     ? scrub.kind === "range"
       ? scrub.isPositive
@@ -331,17 +375,24 @@ export default function App() {
 
   const widgetContent = (
     <WidgetShell
-      title={selectedFund ? selectedFund.shortName : config.portfolioName}
-      subtitleTag={analytics ? `TER ${formatWeightES(analytics.weightedOcf, 2)}` : undefined}
+      title={selectedFund ? selectedFund.shortName : effectivePortfolio.name}
+      subtitleTag={
+        analytics && analytics.weightedOcf !== null
+          ? `TER ${formatWeightES(analytics.weightedOcf, 2)}`
+          : undefined
+      }
       showBack={Boolean(selectedFund)}
       onBack={() => {
         setScrub(null);
-        setSelectedIsin(null);
+        setSelectedAssetId(null);
       }}
+      portfolios={config.portfolios.map((p) => ({ id: p.id, name: p.name }))}
+      activePortfolioId={effectivePortfolio.id}
+      onSelectPortfolio={(pid) => void handleSelectPortfolio(pid)}
       displayMode={displayMode}
       onToggleMode={handleToggleMode}
       refreshing={refreshing}
-      onRefresh={() => void loadMarketData(true)}
+      onRefresh={() => void loadMarketData(true, config)}
       onOpenSettings={() => {
         setSettingsInitialTab("positions");
         setSettingsOpen(true);
@@ -360,7 +411,7 @@ export default function App() {
       {error && !analytics ? (
         <div className="center-state">
           <div>{error}</div>
-          <button type="button" className="btn-secondary" onClick={() => void loadMarketData(true)}>
+          <button type="button" className="btn-secondary" onClick={() => void loadMarketData(true, config)}>
             Reintentar
           </button>
         </div>
@@ -405,7 +456,9 @@ export default function App() {
               fund={selectedFund}
               mode={displayMode}
               hasRealPositions={analytics.hasRealPositions}
-              onOpenFactsheet={() => setFactsheetIsin(selectedFund.isin)}
+              onOpenFactsheet={() => {
+                if (selectedFund.isin) setFactsheetIsin(selectedFund.isin);
+              }}
             />
           )}
 
@@ -413,7 +466,7 @@ export default function App() {
             funds={analytics.funds}
             mode={displayMode}
             hasRealPositions={analytics.hasRealPositions}
-            selectedIsin={selectedIsin}
+            selectedId={selectedAssetId}
             onSelectFund={handleSelectFund}
           />
 
@@ -422,6 +475,12 @@ export default function App() {
               <span>Cierre oficial</span>
               <span>·</span>
               <span>{formatShortDateES(analytics.lastNavDate)}</span>
+              {analytics.hiddenCount > 0 && (
+                <>
+                  <span>·</span>
+                  <span>{analytics.hiddenCount} oculto(s)</span>
+                </>
+              )}
             </span>
             <span>
               {dataOrigin === "live"
@@ -443,7 +502,7 @@ export default function App() {
       {settingsOpen && (
         <SettingsSheet
           config={config}
-          latestNavByIsin={latestNavByIsin}
+          latestNavById={latestNavById}
           driveStatus={driveStatus}
           autostart={autostart}
           isTauri={bridge.isTauri}
@@ -453,6 +512,10 @@ export default function App() {
           updateInfo={updateInfo}
           updateProgress={updateProgress}
           updateError={updateError}
+          onSearchAssets={(q) => bridge.searchAssets(q)}
+          onResolveAssetQuote={(sym) => bridge.resolveAssetQuote(sym)}
+          onExportJson={(draft) => bridge.exportConfigFile(draft)}
+          onImportJson={(raw) => bridge.importConfigJson(raw)}
           onCheckUpdate={() => handleCheckUpdate(false)}
           onInstallUpdate={handleInstallUpdate}
           onSaveConfig={handleSaveConfig}
@@ -476,7 +539,7 @@ export default function App() {
       <div className="preview-caption">
         <span className="dot" />
         <span>
-          Vista previa · Pincha y arrastra el gráfico para medir un rango · Clic en un fondo para ver ficha · Ojo para €/%
+          Vista previa · Multi-cartera · Pincha y arrastra el gráfico · Ojo para €/%
         </span>
       </div>
     </main>

@@ -4,10 +4,15 @@ use serde::Serialize;
 use tauri::{AppHandle, Manager, State};
 use tauri_plugin_opener::OpenerExt;
 use widget_core::cache::LocalStorage;
-use widget_core::gdrive_sync::{run_oauth_pkce_flow, sync_portfolio_with_drive};
-use widget_core::market_data::fetch_all_funds;
+use widget_core::gdrive_sync::{
+    embedded_oauth_credentials, run_oauth_pkce_flow, sync_portfolio_with_drive,
+};
+use widget_core::market_data::{
+    fetch_assets_in_eur, resolve_asset_quote as fetch_asset_quote_meta, search_yahoo_assets,
+};
 use widget_core::types::{
-    DriveSyncStatus, NavCacheFile, NavFetchResult, PortfolioConfigV1, DEFAULT_DRIVE_FOLDER_ID,
+    parse_or_migrate_config, AssetQuoteMeta, DriveSyncStatus, NavCacheFile, NavFetchResult,
+    PortfolioConfigV2, YahooSearchHit,
 };
 
 pub struct AppState {
@@ -18,7 +23,7 @@ pub struct AppState {
 #[serde(rename_all = "camelCase")]
 pub struct SyncResponse {
     pub status: DriveSyncStatus,
-    pub config: PortfolioConfigV1,
+    pub config: PortfolioConfigV2,
 }
 
 #[tauri::command]
@@ -26,12 +31,15 @@ pub async fn fetch_nav_history(
     state: State<'_, AppState>,
     force_refresh: Option<bool>,
 ) -> Result<NavFetchResult, String> {
+    let cfg = state.storage.load_config();
+    let specs = cfg.collect_unique_fetch_specs();
     let cached = state.storage.load_nav_cache();
     let force = force_refresh.unwrap_or(false);
 
     if !force {
         if let Some(ref c) = cached {
-            if LocalStorage::is_cache_fresh(c, Utc::now()) {
+            let all_present = specs.iter().all(|s| c.series.contains_key(&s.id));
+            if all_present && LocalStorage::is_cache_fresh(c, Utc::now()) {
                 return Ok(NavFetchResult {
                     series: c.series.clone(),
                     fetched_at: c.fetched_at.clone(),
@@ -42,11 +50,15 @@ pub async fn fetch_nav_history(
         }
     }
 
-    match fetch_all_funds(cached.as_ref()).await {
+    match fetch_assets_in_eur(&specs, cached.as_ref()).await {
         Ok(res) => {
+            let mut merged_series = cached.map(|c| c.series).unwrap_or_default();
+            for (k, v) in &res.series {
+                merged_series.insert(k.clone(), v.clone());
+            }
             let cache_file = NavCacheFile {
                 fetched_at: res.fetched_at.clone(),
-                series: res.series.clone(),
+                series: merged_series,
             };
             let _ = state.storage.save_nav_cache(&cache_file);
             Ok(res)
@@ -71,15 +83,29 @@ pub async fn fetch_nav_history(
 }
 
 #[tauri::command]
-pub fn load_config(state: State<'_, AppState>) -> PortfolioConfigV1 {
+pub async fn search_assets(query: String) -> Result<Vec<YahooSearchHit>, String> {
+    search_yahoo_assets(&query)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn resolve_asset_quote(symbol: String) -> Result<AssetQuoteMeta, String> {
+    fetch_asset_quote_meta(&symbol)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn load_config(state: State<'_, AppState>) -> PortfolioConfigV2 {
     state.storage.load_config()
 }
 
 #[tauri::command]
 pub fn save_config(
     state: State<'_, AppState>,
-    config: PortfolioConfigV1,
-) -> Result<PortfolioConfigV1, String> {
+    config: PortfolioConfigV2,
+) -> Result<PortfolioConfigV2, String> {
     state
         .storage
         .save_config(&config)
@@ -88,22 +114,55 @@ pub fn save_config(
 }
 
 #[tauri::command]
+pub fn export_config_file(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<String, String> {
+    let cfg = state.storage.load_config();
+    let json = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
+    let date_tag = Utc::now().format("%Y-%m-%d").to_string();
+    let filename = format!("vanguard-portfolio-backup-{date_tag}.json");
+    let target_dir = app
+        .path()
+        .download_dir()
+        .or_else(|_| app.path().document_dir())
+        .unwrap_or_else(|_| state.storage.base_dir().to_path_buf());
+    let _ = std::fs::create_dir_all(&target_dir);
+    let target_path = target_dir.join(filename);
+    std::fs::write(&target_path, json).map_err(|e| e.to_string())?;
+    Ok(target_path.to_string_lossy().into_owned())
+}
+
+#[tauri::command]
+pub fn import_config_json(
+    state: State<'_, AppState>,
+    raw_json: String,
+) -> Result<PortfolioConfigV2, String> {
+    let (mut cfg, _) = parse_or_migrate_config(&raw_json).map_err(|e| e.to_string())?;
+    cfg.updated_at = Utc::now().to_rfc3339();
+    let current = state.storage.load_config();
+    let _ = state.storage.backup_config(&current);
+    state.storage.save_config(&cfg).map_err(|e| e.to_string())?;
+    Ok(cfg)
+}
+
+#[tauri::command]
 pub fn get_drive_status(state: State<'_, AppState>) -> DriveSyncStatus {
+    let has_embedded = embedded_oauth_credentials().is_some();
     match state.storage.load_drive_tokens() {
         Some(tok) => DriveSyncStatus {
             connected: true,
             email: tok.email,
             client_id: tok.client_id,
-            folder_id: tok.folder_id,
+            has_client_secret: tok.client_secret.is_some() || has_embedded,
+            has_embedded_oauth: has_embedded,
+            storage_mode: "appDataFolder".to_string(),
             file_id: tok.file_id,
             last_synced_at: tok.last_synced_at,
             state: "synced".to_string(),
-            message: Some("Listo para sincronizar con Fondos/portfolio.json.".to_string()),
+            message: Some("Listo para sincronizar en tu Drive privado (appDataFolder).".to_string()),
         },
-        None => DriveSyncStatus {
-            folder_id: DEFAULT_DRIVE_FOLDER_ID.to_string(),
-            ..Default::default()
-        },
+        None => DriveSyncStatus::disconnected(has_embedded),
     }
 }
 
@@ -111,18 +170,30 @@ pub fn get_drive_status(state: State<'_, AppState>) -> DriveSyncStatus {
 pub async fn connect_drive(
     app: AppHandle,
     state: State<'_, AppState>,
-    client_id: String,
-    folder_id: String,
+    client_id: Option<String>,
+    client_secret: Option<String>,
 ) -> Result<DriveSyncStatus, String> {
-    let cid = client_id.trim().to_string();
-    let fid = if folder_id.trim().is_empty() {
-        DEFAULT_DRIVE_FOLDER_ID.to_string()
-    } else {
-        folder_id.trim().to_string()
-    };
+    let embedded = embedded_oauth_credentials();
+    let cid = client_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| embedded.as_ref().map(|(id, _)| id.clone()))
+        .ok_or_else(|| {
+            "Falta el OAuth Client ID de escritorio. Ábrelo en 'Credenciales OAuth' o usa Exportar/Importar JSON."
+                .to_string()
+        })?;
+
+    let csecret = client_secret
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| embedded.as_ref().and_then(|(_, sec)| sec.clone()));
 
     let opener_app = app.clone();
-    let tokens = run_oauth_pkce_flow(&cid, &fid, move |url| {
+    let tokens = run_oauth_pkce_flow(&cid, csecret.as_deref(), move |url| {
         opener_app
             .opener()
             .open_url(url, None::<&str>)
@@ -136,15 +207,18 @@ pub async fn connect_drive(
         .save_drive_tokens(&tokens)
         .map_err(|e| e.to_string())?;
 
+    let has_embedded = embedded.is_some();
     Ok(DriveSyncStatus {
         connected: true,
         email: tokens.email,
         client_id: tokens.client_id,
-        folder_id: tokens.folder_id,
+        has_client_secret: tokens.client_secret.is_some() || has_embedded,
+        has_embedded_oauth: has_embedded,
+        storage_mode: "appDataFolder".to_string(),
         file_id: tokens.file_id,
         last_synced_at: tokens.last_synced_at,
         state: "synced".to_string(),
-        message: Some("Conectado a Google Drive.".to_string()),
+        message: Some("Conectado a tu Drive privado (appDataFolder).".to_string()),
     })
 }
 
@@ -166,7 +240,9 @@ pub fn disconnect_drive(state: State<'_, AppState>) -> Result<DriveSyncStatus, S
         .storage
         .clear_drive_tokens()
         .map_err(|e| e.to_string())?;
-    Ok(DriveSyncStatus::default())
+    Ok(DriveSyncStatus::disconnected(
+        embedded_oauth_credentials().is_some(),
+    ))
 }
 
 #[tauri::command]

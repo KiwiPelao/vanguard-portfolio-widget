@@ -38,7 +38,13 @@ export function FundMetricsBar({
         <span className="sep">·</span>
         <span>{formatShortDateES(fund.lastNavDate)}</span>
         <span className="sep">·</span>
-        <span>{fund.isin}</span>
+        <span>{fund.isin ?? fund.symbol}</span>
+        {fund.currency && fund.currency.toUpperCase() !== "EUR" && (
+          <>
+            <span className="sep">·</span>
+            <span>{fund.currency} → EUR</span>
+          </>
+        )}
         {showDrift && fund.realWeight !== null && (
           <>
             <span className="sep">·</span>
@@ -51,12 +57,18 @@ export function FundMetricsBar({
             </span>
           </>
         )}
-        <span className="sep">·</span>
-        <span>OCF {formatWeightES(fund.ocf, 2)}</span>
+        {fund.ocf !== null && (
+          <>
+            <span className="sep">·</span>
+            <span>OCF {formatWeightES(fund.ocf, 2)}</span>
+          </>
+        )}
       </div>
-      <button type="button" className="factsheet-trigger" onClick={onOpenFactsheet}>
-        Ficha ›
-      </button>
+      {fund.hasFactsheet && (
+        <button type="button" className="factsheet-trigger" onClick={onOpenFactsheet}>
+          Ficha ›
+        </button>
+      )}
     </div>
   );
 }

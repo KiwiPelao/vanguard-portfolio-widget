@@ -1,12 +1,12 @@
 use crate::types::{
-    FundNavSeries, FundSymbolSpec, NavCacheFile, NavFetchResult, NavPoint, WidgetError,
-    DEFAULT_FUNDS,
+    AssetFetchSpec, AssetQuoteMeta, FundNavSeries, NavCacheFile, NavFetchResult, NavPoint,
+    WidgetError, YahooSearchHit,
 };
 use chrono::{DateTime, NaiveDate, TimeZone, Utc};
 use regex::Regex;
 use reqwest::Client;
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 const BROWSER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
@@ -19,12 +19,23 @@ pub fn build_http_client() -> Result<Client, WidgetError> {
         .map_err(|e| WidgetError::Network(e.to_string()))
 }
 
-/// Parses Yahoo Finance v8 chart JSON into deduplicated, sorted daily EUR NAV points.
-pub fn parse_yahoo_chart_json(isin: &str, symbol: &str, json_body: &str) -> Result<FundNavSeries, WidgetError> {
+/// Parses Yahoo Finance v8 chart JSON into deduplicated, sorted daily points plus currency.
+pub fn parse_yahoo_chart_with_currency(
+    id: &str,
+    symbol: &str,
+    json_body: &str,
+) -> Result<(FundNavSeries, String), WidgetError> {
     let root: Value = serde_json::from_str(json_body)?;
-    let result = root
-        .pointer("/chart/result/0")
-        .ok_or_else(|| WidgetError::Parse(format!("Respuesta Yahoo sin chart.result[0] para {symbol}")))?;
+    let result = root.pointer("/chart/result/0").ok_or_else(|| {
+        WidgetError::Parse(format!("Respuesta Yahoo sin chart.result[0] para {symbol}"))
+    })?;
+
+    let currency = result
+        .pointer("/meta/currency")
+        .and_then(|v| v.as_str())
+        .unwrap_or("EUR")
+        .trim()
+        .to_string();
 
     let timestamps = result
         .get("timestamp")
@@ -58,13 +69,164 @@ pub fn parse_yahoo_chart_json(isin: &str, symbol: &str, json_body: &str) -> Resu
         .map(|(date, nav)| NavPoint { date, nav })
         .collect();
 
-    Ok(FundNavSeries {
-        isin: isin.to_string(),
-        source: "yahoo".to_string(),
-        symbol: Some(symbol.to_string()),
-        is_stale: false,
-        points,
-    })
+    Ok((
+        FundNavSeries {
+            isin: id.to_string(),
+            source: "yahoo".to_string(),
+            symbol: Some(symbol.to_string()),
+            native_currency: Some(currency.clone()),
+            is_stale: false,
+            points,
+        },
+        currency,
+    ))
+}
+
+/// Backward-compatible wrapper returning only the series.
+pub fn parse_yahoo_chart_json(
+    isin: &str,
+    symbol: &str,
+    json_body: &str,
+) -> Result<FundNavSeries, WidgetError> {
+    parse_yahoo_chart_with_currency(isin, symbol, json_body).map(|(s, _)| s)
+}
+
+/// Normalizes currency code for FX ticker lookup (GBp/GBX pence -> GBP).
+pub fn fx_base_currency(native_currency: &str) -> Option<(String, f64)> {
+    let trimmed = native_currency.trim();
+    if trimmed.eq_ignore_ascii_case("EUR") {
+        return None;
+    }
+    if trimmed == "GBp" || trimmed == "GBX" || trimmed == "gbp" {
+        return Some(("GBP".to_string(), 0.01));
+    }
+    Some((trimmed.to_uppercase(), 1.0))
+}
+
+/// Converts a historical price series into EUR using LOCF-aligned FX rates.
+pub fn convert_series_to_eur(
+    mut series: FundNavSeries,
+    native_currency: &str,
+    fx_series: Option<&FundNavSeries>,
+) -> FundNavSeries {
+    let Some((_, unit_scale)) = fx_base_currency(native_currency) else {
+        series.native_currency = Some("EUR".to_string());
+        return series;
+    };
+    let Some(fx) = fx_series else {
+        series.native_currency = Some(native_currency.to_string());
+        return series;
+    };
+    if fx.points.is_empty() {
+        return series;
+    }
+
+    let fx_map: BTreeMap<&str, f64> = fx.points.iter().map(|p| (p.date.as_str(), p.nav)).collect();
+    let earliest_rate = fx.points[0].nav;
+    let fx_dates: Vec<(&str, f64)> = fx_map.into_iter().collect();
+
+    let mut fx_idx = 0usize;
+    let mut current_rate = earliest_rate;
+    let converted = series
+        .points
+        .into_iter()
+        .map(|pt| {
+            while fx_idx < fx_dates.len() && fx_dates[fx_idx].0 <= pt.date.as_str() {
+                current_rate = fx_dates[fx_idx].1;
+                fx_idx += 1;
+            }
+            let eur_val = pt.nav * unit_scale * current_rate;
+            NavPoint {
+                date: pt.date,
+                nav: (eur_val * 10000.0).round() / 10000.0,
+            }
+        })
+        .collect();
+
+    series.points = converted;
+    series.native_currency = Some(native_currency.to_string());
+    series
+}
+
+/// Parses Yahoo Finance v1 search JSON into clean asset suggestions.
+pub fn parse_yahoo_search_json(json_body: &str) -> Result<Vec<YahooSearchHit>, WidgetError> {
+    let root: Value = serde_json::from_str(json_body)?;
+    let quotes = root
+        .get("quotes")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+
+    let mut out = Vec::new();
+    for q in quotes {
+        let symbol = q
+            .get("symbol")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if symbol.is_empty() {
+            continue;
+        }
+        let quote_type = q
+            .get("quoteType")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_uppercase();
+        if !matches!(
+            quote_type.as_str(),
+            "MUTUALFUND" | "ETF" | "EQUITY" | "INDEX" | ""
+        ) {
+            continue;
+        }
+        let long_name = q
+            .get("longname")
+            .or_else(|| q.get("longName"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let short_name = q
+            .get("shortname")
+            .or_else(|| q.get("shortName"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let exchange = q
+            .get("exchDisp")
+            .or_else(|| q.get("exchange"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+
+        let display_name = if !long_name.is_empty() {
+            long_name
+        } else if !short_name.is_empty() {
+            short_name.clone()
+        } else {
+            symbol.clone()
+        };
+        let display_short = if !short_name.is_empty() && short_name != symbol {
+            short_name
+        } else {
+            display_name.chars().take(24).collect()
+        };
+
+        out.push(YahooSearchHit {
+            symbol,
+            name: display_name,
+            short_name: display_short,
+            quote_type: if quote_type.is_empty() {
+                "ASSET".to_string()
+            } else {
+                quote_type
+            },
+            exchange,
+        });
+    }
+    Ok(out)
 }
 
 /// Parses Financial Times tearsheet summary HTML to extract the latest official EUR NAV and date.
@@ -96,15 +258,17 @@ pub fn parse_ft_summary_html(html: &str) -> Result<NavPoint, WidgetError> {
     Ok(NavPoint { date: date_str, nav })
 }
 
-async fn fetch_yahoo_fund(client: &Client, spec: &FundSymbolSpec) -> Result<FundNavSeries, WidgetError> {
+async fn fetch_yahoo_chart_raw(
+    client: &Client,
+    symbol: &str,
+    range: &str,
+) -> Result<String, WidgetError> {
     let hosts = ["query1.finance.yahoo.com", "query2.finance.yahoo.com"];
+    let encoded = urlencoding::encode(symbol);
     let mut last_err = String::new();
 
     for host in hosts {
-        let url = format!(
-            "https://{host}/v8/finance/chart/{}?range=5y&interval=1d",
-            spec.yahoo_symbol
-        );
+        let url = format!("https://{host}/v8/finance/chart/{encoded}?range={range}&interval=1d");
         match client
             .get(&url)
             .header("Accept", "application/json")
@@ -112,11 +276,10 @@ async fn fetch_yahoo_fund(client: &Client, spec: &FundSymbolSpec) -> Result<Fund
             .await
         {
             Ok(resp) if resp.status().is_success() => {
-                let body = resp
+                return resp
                     .text()
                     .await
-                    .map_err(|e| WidgetError::Network(e.to_string()))?;
-                return parse_yahoo_chart_json(spec.isin, spec.yahoo_symbol, &body);
+                    .map_err(|e| WidgetError::Network(e.to_string()));
             }
             Ok(resp) => {
                 last_err = format!("{host} respondió HTTP {}", resp.status());
@@ -126,14 +289,13 @@ async fn fetch_yahoo_fund(client: &Client, spec: &FundSymbolSpec) -> Result<Fund
             }
         }
     }
-
     Err(WidgetError::Network(last_err))
 }
 
-async fn fetch_ft_latest(client: &Client, spec: &FundSymbolSpec) -> Result<NavPoint, WidgetError> {
+async fn fetch_ft_latest(client: &Client, ft_symbol: &str) -> Result<NavPoint, WidgetError> {
     let url = format!(
         "https://markets.ft.com/data/funds/tearsheet/summary?s={}",
-        spec.ft_symbol
+        urlencoding::encode(ft_symbol)
     );
     let resp = client
         .get(&url)
@@ -143,9 +305,8 @@ async fn fetch_ft_latest(client: &Client, spec: &FundSymbolSpec) -> Result<NavPo
         .map_err(|e| WidgetError::Network(e.to_string()))?;
     if !resp.status().is_success() {
         return Err(WidgetError::Network(format!(
-            "FT respondió HTTP {} para {}",
-            resp.status(),
-            spec.ft_symbol
+            "FT respondió HTTP {} para {ft_symbol}",
+            resp.status()
         )));
     }
     let html = resp
@@ -155,13 +316,13 @@ async fn fetch_ft_latest(client: &Client, spec: &FundSymbolSpec) -> Result<NavPo
     parse_ft_summary_html(&html)
 }
 
-fn merge_point_into_series(mut series: FundNavSeries, point: NavPoint, source: &str) -> FundNavSeries {
-    let mut by_date: BTreeMap<String, f64> = series
-        .points
-        .into_iter()
-        .map(|p| (p.date, p.nav))
-        .collect();
-    // Only insert FT point if it is strictly newer or absent
+fn merge_point_into_series(
+    mut series: FundNavSeries,
+    point: NavPoint,
+    source: &str,
+) -> FundNavSeries {
+    let mut by_date: BTreeMap<String, f64> =
+        series.points.into_iter().map(|p| (p.date, p.nav)).collect();
     if !by_date.contains_key(&point.date) {
         by_date.insert(point.date, point.nav);
     }
@@ -174,19 +335,147 @@ fn merge_point_into_series(mut series: FundNavSeries, point: NavPoint, source: &
     series
 }
 
-pub async fn fetch_all_funds(cached: Option<&NavCacheFile>) -> Result<NavFetchResult, WidgetError> {
+pub async fn search_yahoo_assets(query: &str) -> Result<Vec<YahooSearchHit>, WidgetError> {
+    let trimmed = query.trim();
+    if trimmed.len() < 2 {
+        return Ok(vec![]);
+    }
+    let client = build_http_client()?;
+    let encoded = urlencoding::encode(trimmed);
+    let hosts = ["query1.finance.yahoo.com", "query2.finance.yahoo.com"];
+    let mut last_err = String::new();
+
+    for host in hosts {
+        let url =
+            format!("https://{host}/v1/finance/search?q={encoded}&quotesCount=8&newsCount=0");
+        match client
+            .get(&url)
+            .header("Accept", "application/json")
+            .send()
+            .await
+        {
+            Ok(resp) if resp.status().is_success() => {
+                let body = resp
+                    .text()
+                    .await
+                    .map_err(|e| WidgetError::Network(e.to_string()))?;
+                return parse_yahoo_search_json(&body);
+            }
+            Ok(resp) => last_err = format!("{host} respondió HTTP {}", resp.status()),
+            Err(e) => last_err = format!("{host}: {e}"),
+        }
+    }
+    Err(WidgetError::Network(last_err))
+}
+
+pub async fn resolve_asset_quote(symbol: &str) -> Result<AssetQuoteMeta, WidgetError> {
+    let client = build_http_client()?;
+    let body = fetch_yahoo_chart_raw(&client, symbol.trim(), "5d").await?;
+    let root: Value = serde_json::from_str(&body)?;
+    let meta = root
+        .pointer("/chart/result/0/meta")
+        .ok_or_else(|| WidgetError::Parse(format!("Sin metadata para {symbol}")))?;
+
+    let canonical_symbol = meta
+        .get("symbol")
+        .and_then(|v| v.as_str())
+        .unwrap_or(symbol)
+        .to_string();
+    let currency = meta
+        .get("currency")
+        .and_then(|v| v.as_str())
+        .unwrap_or("EUR")
+        .to_string();
+    let long_name = meta
+        .get("longName")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let short_name = meta
+        .get("shortName")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let exchange = meta
+        .get("exchangeName")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let instrument_type = meta
+        .get("instrumentType")
+        .and_then(|v| v.as_str())
+        .unwrap_or("ASSET")
+        .to_string();
+
+    let (series, _) = parse_yahoo_chart_with_currency(&canonical_symbol, &canonical_symbol, &body)?;
+    let latest_native = series
+        .points
+        .last()
+        .map(|p| p.nav)
+        .or_else(|| meta.get("regularMarketPrice").and_then(|v| v.as_f64()))
+        .unwrap_or(0.0);
+
+    let latest_eur = if let Some((fx_ccy, scale)) = fx_base_currency(&currency) {
+        let fx_symbol = format!("{fx_ccy}EUR=X");
+        match fetch_yahoo_chart_raw(&client, &fx_symbol, "5d").await {
+            Ok(fx_body) => {
+                let (fx_s, _) = parse_yahoo_chart_with_currency(&fx_symbol, &fx_symbol, &fx_body)?;
+                let rate = fx_s.points.last().map(|p| p.nav).unwrap_or(1.0);
+                (latest_native * scale * rate * 10000.0).round() / 10000.0
+            }
+            Err(_) => latest_native,
+        }
+    } else {
+        latest_native
+    };
+
+    let name = if !long_name.is_empty() {
+        long_name
+    } else if !short_name.is_empty() {
+        short_name.clone()
+    } else {
+        canonical_symbol.clone()
+    };
+    let display_short = if !short_name.is_empty() && short_name != canonical_symbol {
+        short_name
+    } else {
+        name.chars().take(24).collect()
+    };
+
+    Ok(AssetQuoteMeta {
+        symbol: canonical_symbol,
+        name,
+        short_name: display_short,
+        currency,
+        exchange,
+        instrument_type,
+        latest_price_native: latest_native,
+        latest_price_eur: latest_eur,
+    })
+}
+
+pub async fn fetch_assets_in_eur(
+    specs: &[AssetFetchSpec],
+    cached: Option<&NavCacheFile>,
+) -> Result<NavFetchResult, WidgetError> {
     let client = build_http_client()?;
     let mut warnings: Vec<String> = Vec::new();
+    let mut pending_series: Vec<(AssetFetchSpec, FundNavSeries, String)> = Vec::new();
     let mut out_series: BTreeMap<String, FundNavSeries> = BTreeMap::new();
+    let mut needed_fx: BTreeSet<String> = BTreeSet::new();
     let mut any_live = false;
 
-    // Fetch all 5 funds in parallel from Yahoo Finance
     let mut handles = Vec::new();
-    for spec in DEFAULT_FUNDS {
+    for spec in specs {
         let c = client.clone();
+        let sp = spec.clone();
         handles.push(tokio::spawn(async move {
-            let res = fetch_yahoo_fund(&c, &spec).await;
-            (spec, res)
+            let res = fetch_yahoo_chart_raw(&c, &sp.symbol, "5y")
+                .await
+                .and_then(|body| parse_yahoo_chart_with_currency(&sp.id, &sp.symbol, &body));
+            (sp, res)
         }));
     }
 
@@ -196,50 +485,98 @@ pub async fn fetch_all_funds(cached: Option<&NavCacheFile>) -> Result<NavFetchRe
             .map_err(|e| WidgetError::Network(e.to_string()))?;
 
         match res {
-            Ok(series) => {
+            Ok((series, currency)) => {
                 any_live = true;
-                out_series.insert(spec.isin.to_string(), series);
+                if let Some((fx_ccy, _)) = fx_base_currency(&currency) {
+                    needed_fx.insert(fx_ccy);
+                }
+                pending_series.push((spec, series, currency));
             }
             Err(yahoo_err) => {
-                let prev_cached = cached.and_then(|c| c.series.get(spec.isin)).cloned();
-                match fetch_ft_latest(&client, &spec).await {
-                    Ok(ft_pt) => {
-                        any_live = true;
-                        warnings.push(format!(
-                            "{}: Yahoo falló ({yahoo_err}); actualizado con FT ({}).",
-                            spec.isin, ft_pt.date
-                        ));
-                        let merged = if let Some(prev) = prev_cached {
-                            merge_point_into_series(prev, ft_pt, "yahoo+ft")
-                        } else {
-                            FundNavSeries {
-                                isin: spec.isin.to_string(),
-                                source: "ft".to_string(),
-                                symbol: Some(spec.ft_symbol.to_string()),
-                                is_stale: false,
-                                points: vec![ft_pt],
-                            }
-                        };
-                        out_series.insert(spec.isin.to_string(), merged);
-                    }
-                    Err(ft_err) => {
-                        if let Some(mut stale) = prev_cached {
-                            stale.is_stale = true;
+                let prev_cached = cached.and_then(|c| c.series.get(&spec.id)).cloned();
+                if let Some(ft_sym) = spec.ft_symbol.as_deref() {
+                    match fetch_ft_latest(&client, ft_sym).await {
+                        Ok(ft_pt) => {
+                            any_live = true;
                             warnings.push(format!(
-                                "{}: usando caché local (Yahoo: {yahoo_err}; FT: {ft_err}).",
-                                spec.isin
+                                "{}: Yahoo falló ({yahoo_err}); actualizado con FT ({}).",
+                                spec.id, ft_pt.date
                             ));
-                            out_series.insert(spec.isin.to_string(), stale);
-                        } else {
-                            return Err(WidgetError::Network(format!(
-                                "Sin datos para {} (Yahoo: {yahoo_err}; FT: {ft_err})",
-                                spec.isin
-                            )));
+                            let merged = if let Some(prev) = prev_cached {
+                                merge_point_into_series(prev, ft_pt, "yahoo+ft")
+                            } else {
+                                FundNavSeries {
+                                    isin: spec.id.clone(),
+                                    source: "ft".to_string(),
+                                    symbol: Some(ft_sym.to_string()),
+                                    native_currency: Some("EUR".to_string()),
+                                    is_stale: false,
+                                    points: vec![ft_pt],
+                                }
+                            };
+                            out_series.insert(spec.id.clone(), merged);
+                            continue;
+                        }
+                        Err(ft_err) => {
+                            warnings.push(format!("{}: FT también falló ({ft_err}).", spec.id));
                         }
                     }
                 }
+
+                if let Some(mut stale) = prev_cached {
+                    stale.is_stale = true;
+                    warnings.push(format!(
+                        "{}: usando caché local (Yahoo: {yahoo_err}).",
+                        spec.id
+                    ));
+                    out_series.insert(spec.id.clone(), stale);
+                } else {
+                    warnings.push(format!("Sin datos para {}: {yahoo_err}", spec.id));
+                }
             }
         }
+    }
+
+    // Fetch each required FX pair ({CCY}EUR=X) once in parallel
+    let mut fx_map: BTreeMap<String, FundNavSeries> = BTreeMap::new();
+    let mut fx_handles = Vec::new();
+    for ccy in needed_fx {
+        let c = client.clone();
+        fx_handles.push(tokio::spawn(async move {
+            let pair = format!("{ccy}EUR=X");
+            let res = fetch_yahoo_chart_raw(&c, &pair, "5y")
+                .await
+                .and_then(|body| parse_yahoo_chart_with_currency(&pair, &pair, &body));
+            (ccy, res)
+        }));
+    }
+    for handle in fx_handles {
+        if let Ok((ccy, Ok((fx_series, _)))) = handle.await {
+            fx_map.insert(ccy, fx_series);
+        }
+    }
+
+    for (spec, series, currency) in pending_series {
+        if let Some((fx_ccy, _)) = fx_base_currency(&currency) {
+            if let Some(fx_s) = fx_map.get(&fx_ccy) {
+                let converted = convert_series_to_eur(series, &currency, Some(fx_s));
+                out_series.insert(spec.id, converted);
+            } else {
+                warnings.push(format!(
+                    "{}: no se pudo obtener FX {fx_ccy}EUR=X; mostrando en {currency}.",
+                    spec.id
+                ));
+                out_series.insert(spec.id, series);
+            }
+        } else {
+            out_series.insert(spec.id, series);
+        }
+    }
+
+    if out_series.is_empty() {
+        return Err(WidgetError::Network(
+            warnings.join(" | "),
+        ));
     }
 
     let fetched_at: DateTime<Utc> = Utc::now();
@@ -260,6 +597,7 @@ mod tests {
         let sample = r#"{
             "chart": {
                 "result": [{
+                    "meta": { "currency": "EUR" },
                     "timestamp": [1766966400, 1767052800, 1767052800],
                     "indicators": {
                         "quote": [{
@@ -269,11 +607,75 @@ mod tests {
                 }]
             }
         }"#;
-        let series = parse_yahoo_chart_json("IE00BFPM9V94", "0P00011HBK.F", sample).unwrap();
+        let (series, ccy) =
+            parse_yahoo_chart_with_currency("IE00BFPM9V94", "0P00011HBK.F", sample).unwrap();
+        assert_eq!(ccy, "EUR");
         assert_eq!(series.isin, "IE00BFPM9V94");
         assert_eq!(series.points.len(), 2);
         assert_eq!(series.points[0].nav, 611.5172);
         assert_eq!(series.points[1].nav, 613.2659);
+    }
+
+    #[test]
+    fn converts_usd_and_gbp_pence_series_to_eur_with_locf() {
+        let usd_series = FundNavSeries {
+            isin: "VOO".to_string(),
+            source: "yahoo".to_string(),
+            symbol: Some("VOO".to_string()),
+            native_currency: Some("USD".to_string()),
+            is_stale: false,
+            points: vec![
+                NavPoint { date: "2026-01-02".to_string(), nav: 100.0 },
+                NavPoint { date: "2026-01-05".to_string(), nav: 110.0 },
+            ],
+        };
+        let usd_fx = FundNavSeries {
+            isin: "USDEUR=X".to_string(),
+            source: "yahoo".to_string(),
+            symbol: Some("USDEUR=X".to_string()),
+            native_currency: Some("EUR".to_string()),
+            is_stale: false,
+            points: vec![
+                NavPoint { date: "2026-01-02".to_string(), nav: 0.90 },
+                // 2026-01-05 missing -> LOCF keeps 0.90
+            ],
+        };
+        let eur_from_usd = convert_series_to_eur(usd_series, "USD", Some(&usd_fx));
+        assert_eq!(eur_from_usd.points[0].nav, 90.0);
+        assert_eq!(eur_from_usd.points[1].nav, 99.0);
+
+        let gbp_pence = FundNavSeries {
+            isin: "VUAG.L".to_string(),
+            source: "yahoo".to_string(),
+            symbol: Some("VUAG.L".to_string()),
+            native_currency: Some("GBp".to_string()),
+            is_stale: false,
+            points: vec![NavPoint { date: "2026-01-02".to_string(), nav: 8000.0 }], // £80.00
+        };
+        let gbp_fx = FundNavSeries {
+            isin: "GBPEUR=X".to_string(),
+            source: "yahoo".to_string(),
+            symbol: Some("GBPEUR=X".to_string()),
+            native_currency: Some("EUR".to_string()),
+            is_stale: false,
+            points: vec![NavPoint { date: "2026-01-02".to_string(), nav: 1.20 }],
+        };
+        let eur_from_gbp = convert_series_to_eur(gbp_pence, "GBp", Some(&gbp_fx));
+        assert_eq!(eur_from_gbp.points[0].nav, 96.0);
+    }
+
+    #[test]
+    fn parses_yahoo_search_results() {
+        let json = r#"{
+            "quotes": [
+                {"symbol": "VWCE.DE", "shortname": "Vanguard FTSE All-World", "quoteType": "ETF", "exchDisp": "XETRA"},
+                {"symbol": "EURUSD=X", "shortname": "EUR/USD", "quoteType": "CURRENCY", "exchDisp": "CCY"}
+            ]
+        }"#;
+        let hits = parse_yahoo_search_json(json).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].symbol, "VWCE.DE");
+        assert_eq!(hits[0].quote_type, "ETF");
     }
 
     #[test]

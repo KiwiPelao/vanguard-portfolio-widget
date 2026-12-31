@@ -1,18 +1,25 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import {
-  DEFAULT_DRIVE_FOLDER_ID,
+  ALL_PORTFOLIOS_ID,
   TIME_RANGES,
+  createPortfolioEntry,
   distributeSharesByWeights,
   formatEurES,
   formatFullDateES,
-  getFundByIsin,
   normalizeWeights,
+  type AssetHoldingConfig,
   type DisplayMode,
-  type PortfolioConfigV1,
+  type PortfolioConfigV2,
+  type PortfolioEntry,
   type TimeRange,
   type WindowMode,
 } from "@portfolio/core";
-import type { DriveSyncStatus, UpdateInfo, UpdateProgress } from "../services/bridge.ts";
+import type {
+  DriveSyncStatus,
+  UpdateInfo,
+  UpdateProgress,
+  YahooSearchHit,
+} from "../services/bridge.ts";
 
 export type SettingsTabId = "positions" | "appearance" | "drive" | "updates";
 export type UpdateStatus =
@@ -25,8 +32,8 @@ export type UpdateStatus =
   | "error";
 
 interface SettingsSheetProps {
-  config: PortfolioConfigV1;
-  latestNavByIsin: Record<string, number>;
+  config: PortfolioConfigV2;
+  latestNavById: Record<string, number>;
   driveStatus: DriveSyncStatus;
   autostart: boolean;
   isTauri: boolean;
@@ -36,19 +43,44 @@ interface SettingsSheetProps {
   updateInfo: UpdateInfo | null;
   updateProgress: UpdateProgress | null;
   updateError: string | null;
+  onSearchAssets: (query: string) => Promise<YahooSearchHit[]>;
+  onResolveAssetQuote: (symbol: string) => Promise<{
+    symbol: string;
+    name: string;
+    shortName: string;
+    currency: string;
+    exchange: string;
+    instrumentType: string;
+    latestPriceNative: number;
+    latestPriceEur: number;
+  }>;
+  onExportJson: (draft: PortfolioConfigV2) => Promise<string>;
+  onImportJson: (rawJson: string) => Promise<PortfolioConfigV2>;
   onCheckUpdate: () => Promise<void>;
   onInstallUpdate: () => Promise<void>;
-  onSaveConfig: (next: PortfolioConfigV1) => Promise<void>;
-  onConnectDrive: (clientId: string, folderId: string) => Promise<void>;
+  onSaveConfig: (next: PortfolioConfigV2) => Promise<void>;
+  onConnectDrive: (clientId?: string, clientSecret?: string) => Promise<void>;
   onSyncDrive: (direction: "auto" | "upload" | "download") => Promise<void>;
   onDisconnectDrive: () => Promise<void>;
   onToggleAutostart: (enabled: boolean) => Promise<void>;
   onClose: () => void;
 }
 
+function cloneConfigV2(cfg: PortfolioConfigV2): PortfolioConfigV2 {
+  return {
+    ...cfg,
+    display: { ...cfg.display },
+    portfolios: cfg.portfolios.map((p) => ({
+      ...p,
+      contributions: { ...p.contributions },
+      funds: p.funds.map((f) => ({ ...f })),
+    })),
+  };
+}
+
 export function SettingsSheet({
   config,
-  latestNavByIsin,
+  latestNavById,
   driveStatus,
   autostart,
   isTauri,
@@ -58,6 +90,10 @@ export function SettingsSheet({
   updateInfo,
   updateProgress,
   updateError,
+  onSearchAssets,
+  onResolveAssetQuote,
+  onExportJson,
+  onImportJson,
   onCheckUpdate,
   onInstallUpdate,
   onSaveConfig,
@@ -68,38 +104,82 @@ export function SettingsSheet({
   onClose,
 }: SettingsSheetProps) {
   const [tab, setTab] = useState<SettingsTabId>(initialTab);
-  const [draft, setDraft] = useState<PortfolioConfigV1>(() => ({
-    ...config,
-    display: { ...config.display },
-    contributions: { ...config.contributions },
-    funds: config.funds.map((f) => ({ ...f })),
-  }));
+  const [draft, setDraft] = useState<PortfolioConfigV2>(() => cloneConfigV2(config));
+  const [editingPortfolioId, setEditingPortfolioId] = useState<string>(() => {
+    if (
+      config.activePortfolioId !== ALL_PORTFOLIOS_ID &&
+      config.portfolios.some((p) => p.id === config.activePortfolioId)
+    ) {
+      return config.activePortfolioId;
+    }
+    return config.portfolios[0]!.id;
+  });
   const [autoDistribute, setAutoDistribute] = useState(true);
+  const [localNavs, setLocalNavs] = useState<Record<string, number>>(latestNavById);
+
+  // New portfolio inline form
+  const [newPfOpen, setNewPfOpen] = useState(false);
+  const [newPfName, setNewPfName] = useState("");
+  const [newPfTemplate, setNewPfTemplate] = useState<"vanguard" | "empty">("vanguard");
+
+  // Asset search state
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [searchQuery, setSearchQuery] = useState("");
+  const [searchResults, setSearchResults] = useState<YahooSearchHit[]>([]);
+  const [searchBusy, setSearchBusy] = useState(false);
+  const [addingSymbol, setAddingSymbol] = useState<string | null>(null);
+
+  // Drive OAuth credentials state (collapsed when build has embedded OAuth)
   const [clientId, setClientId] = useState(driveStatus.clientId);
-  const [folderId, setFolderId] = useState(driveStatus.folderId || DEFAULT_DRIVE_FOLDER_ID);
+  const [clientSecret, setClientSecret] = useState("");
+  const [oauthExpanded, setOauthExpanded] = useState(
+    !driveStatus.hasEmbeddedOauth && !driveStatus.connected,
+  );
   const [saving, setSaving] = useState(false);
   const [driveBusy, setDriveBusy] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-  const hadSharesInitially = config.funds.some((f) => f.shares > 0);
-  const weightSumPct = draft.funds.reduce((acc, f) => acc + f.targetWeight * 100, 0);
-  const weightsValid = Math.abs(weightSumPct - 100) <= 0.1;
+  const activePf: PortfolioEntry =
+    draft.portfolios.find((p) => p.id === editingPortfolioId) ?? draft.portfolios[0]!;
+
+  const weightSumPct = activePf.funds.reduce((acc, f) => acc + f.targetWeight * 100, 0);
+  const weightsValid = activePf.funds.length > 0 && Math.abs(weightSumPct - 100) <= 0.15;
+  const allPortfoliosValid = draft.portfolios.every((p) => {
+    if (p.funds.length === 0) return false;
+    const sum = p.funds.reduce((acc, f) => acc + f.targetWeight * 100, 0);
+    return Math.abs(sum - 100) <= 0.15;
+  });
+
+  const navForHolding = (h: AssetHoldingConfig) =>
+    localNavs[h.id] ?? localNavs[h.symbol] ?? (h.isin ? localNavs[h.isin] : undefined) ?? 0;
+
+  const updateActivePortfolio = (updater: (p: PortfolioEntry) => PortfolioEntry) => {
+    setDraft((prev) => ({
+      ...prev,
+      portfolios: prev.portfolios.map((p) => (p.id === activePf.id ? updater(p) : p)),
+    }));
+  };
 
   const handleCapitalChange = (rawVal: string) => {
     const val = Number.parseFloat(rawVal.replace(",", "."));
     const total = Number.isFinite(val) && val >= 0 ? val : 0;
-    setDraft((prev) => {
-      const nextFunds = autoDistribute
-        ? distributeSharesByWeights(total, prev.funds, latestNavByIsin)
-        : prev.funds;
-      const shouldSwitchToEur = !hadSharesInitially && total > 0 && autoDistribute;
-      return {
-        ...prev,
-        contributions: { totalContributedEur: total },
-        display: shouldSwitchToEur ? { ...prev.display, defaultMode: "eur" } : prev.display,
-        funds: nextFunds,
-      };
-    });
+    const hadShares = activePf.funds.some((f) => f.shares > 0);
+    setDraft((prev) => ({
+      ...prev,
+      display:
+        !hadShares && total > 0 && autoDistribute
+          ? { ...prev.display, defaultMode: "eur" }
+          : prev.display,
+      portfolios: prev.portfolios.map((p) => {
+        if (p.id !== activePf.id) return p;
+        const nextFunds = autoDistribute
+          ? distributeSharesByWeights(total, p.funds, localNavs)
+          : p.funds;
+        return { ...p, contributions: { totalContributedEur: total }, funds: nextFunds };
+      }),
+    }));
   };
 
   const updateFundField = (idx: number, field: "targetWeight" | "shares", rawVal: string) => {
@@ -108,55 +188,62 @@ export function SettingsSheet({
 
     if (field === "shares") {
       setAutoDistribute(false);
-      setDraft((prev) => ({
-        ...prev,
-        funds: prev.funds.map((f, i) => (i === idx ? { ...f, shares: safe } : f)),
+      updateActivePortfolio((p) => ({
+        ...p,
+        funds: p.funds.map((f, i) => (i === idx ? { ...f, shares: safe } : f)),
       }));
       return;
     }
 
-    setDraft((prev) => {
-      const updatedWeights = prev.funds.map((f, i) =>
+    updateActivePortfolio((p) => {
+      const updatedWeights = p.funds.map((f, i) =>
         i === idx ? { ...f, targetWeight: safe / 100 } : f,
       );
       const nextFunds =
-        autoDistribute && prev.contributions.totalContributedEur > 0
-          ? distributeSharesByWeights(
-              prev.contributions.totalContributedEur,
-              updatedWeights,
-              latestNavByIsin,
-            )
+        autoDistribute && p.contributions.totalContributedEur > 0
+          ? distributeSharesByWeights(p.contributions.totalContributedEur, updatedWeights, localNavs)
           : updatedWeights;
-      return { ...prev, funds: nextFunds };
+      return { ...p, funds: nextFunds };
+    });
+  };
+
+  const handleRemoveFund = (idx: number) => {
+    if (activePf.funds.length <= 1) return;
+    updateActivePortfolio((p) => {
+      const remaining = p.funds.filter((_, i) => i !== idx);
+      const normalized = normalizeWeights(remaining);
+      const nextFunds =
+        autoDistribute && p.contributions.totalContributedEur > 0
+          ? distributeSharesByWeights(p.contributions.totalContributedEur, normalized, localNavs)
+          : normalized;
+      return { ...p, funds: nextFunds };
     });
   };
 
   const handleDistributeNow = () => {
     setAutoDistribute(true);
-    setDraft((prev) => {
-      const total = prev.contributions.totalContributedEur;
-      const normalized = normalizeWeights(prev.funds);
+    setErrorMsg(null);
+    updateActivePortfolio((p) => {
+      const normalized = normalizeWeights(p.funds);
       return {
-        ...prev,
-        display: total > 0 ? { ...prev.display, defaultMode: "eur" } : prev.display,
-        funds: distributeSharesByWeights(total, normalized, latestNavByIsin),
+        ...p,
+        funds: distributeSharesByWeights(p.contributions.totalContributedEur, normalized, localNavs),
       };
     });
+    if (activePf.contributions.totalContributedEur > 0) {
+      setDraft((prev) => ({ ...prev, display: { ...prev.display, defaultMode: "eur" } }));
+    }
     setNotice("Participaciones distribuidas según los pesos objetivo.");
   };
 
   const handleNormalize = () => {
-    setDraft((prev) => {
-      const normalized = normalizeWeights(prev.funds);
+    updateActivePortfolio((p) => {
+      const normalized = normalizeWeights(p.funds);
       return {
-        ...prev,
+        ...p,
         funds:
-          autoDistribute && prev.contributions.totalContributedEur > 0
-            ? distributeSharesByWeights(
-                prev.contributions.totalContributedEur,
-                normalized,
-                latestNavByIsin,
-              )
+          autoDistribute && p.contributions.totalContributedEur > 0
+            ? distributeSharesByWeights(p.contributions.totalContributedEur, normalized, localNavs)
             : normalized,
       };
     });
@@ -164,41 +251,142 @@ export function SettingsSheet({
 
   const handleClearPositions = () => {
     setAutoDistribute(true);
+    updateActivePortfolio((p) => ({
+      ...p,
+      contributions: { totalContributedEur: 0 },
+      funds: p.funds.map((f) => ({ ...f, shares: 0 })),
+    }));
+    setNotice("Posiciones borradas en esta cartera.");
+  };
+
+  const handleCreatePortfolio = () => {
+    const safeName = newPfName.trim() || `Cartera ${draft.portfolios.length + 1}`;
+    const created = createPortfolioEntry(safeName, newPfTemplate === "vanguard");
     setDraft((prev) => ({
       ...prev,
-      contributions: { totalContributedEur: 0 },
-      display: { ...prev.display, defaultMode: "percent" },
-      funds: prev.funds.map((f) => ({ ...f, shares: 0 })),
+      activePortfolioId: created.id,
+      portfolios: [...prev.portfolios, created],
     }));
-    setNotice("Posiciones borradas (modo modelo % por defecto).");
+    setEditingPortfolioId(created.id);
+    setNewPfName("");
+    setNewPfOpen(false);
+    setSearchOpen(newPfTemplate === "empty");
+    setNotice(`Cartera «${safeName}» creada.`);
+    setErrorMsg(null);
+  };
+
+  const handleDeletePortfolio = () => {
+    if (draft.portfolios.length <= 1) return;
+    const remaining = draft.portfolios.filter((p) => p.id !== activePf.id);
+    const nextActive =
+      draft.activePortfolioId === activePf.id ? remaining[0]!.id : draft.activePortfolioId;
+    setDraft((prev) => ({
+      ...prev,
+      activePortfolioId: nextActive,
+      portfolios: remaining,
+    }));
+    setEditingPortfolioId(remaining[0]!.id);
+    setNotice(`Cartera «${activePf.name}» eliminada.`);
+  };
+
+  const handleRunSearch = async () => {
+    const q = searchQuery.trim();
+    if (q.length < 2) return;
+    setSearchBusy(true);
+    setErrorMsg(null);
+    try {
+      const hits = await onSearchAssets(q);
+      setSearchResults(hits);
+      if (hits.length === 0) {
+        setNotice("Sin resultados en Yahoo Finance para esa búsqueda.");
+      } else {
+        setNotice(null);
+      }
+    } catch (e) {
+      setErrorMsg(e instanceof Error ? e.message : "Error buscando en Yahoo Finance.");
+    } finally {
+      setSearchBusy(false);
+    }
+  };
+
+  const handleAddSearchHit = async (hit: YahooSearchHit) => {
+    if (activePf.funds.some((f) => f.symbol.toUpperCase() === hit.symbol.toUpperCase())) {
+      setNotice(`${hit.symbol} ya está en esta cartera.`);
+      return;
+    }
+    setAddingSymbol(hit.symbol);
+    setErrorMsg(null);
+    try {
+      const meta = await onResolveAssetQuote(hit.symbol);
+      const isinMatch = /^[A-Z]{2}[A-Z0-9]{9}[0-9]$/.test(searchQuery.trim().toUpperCase())
+        ? searchQuery.trim().toUpperCase()
+        : null;
+      const newHolding: AssetHoldingConfig = {
+        id: isinMatch ?? meta.symbol,
+        symbol: meta.symbol,
+        isin: isinMatch,
+        ftSymbol: isinMatch ? `${isinMatch}:EUR` : null,
+        name: meta.name,
+        shortName:
+          meta.shortName && meta.shortName.length <= 28
+            ? meta.shortName
+            : hit.shortName || meta.symbol,
+        category: hit.quoteType === "MUTUALFUND" ? "Fondo" : hit.quoteType || "Activo",
+        currency: meta.currency || "EUR",
+        ocf: null,
+        targetWeight: activePf.funds.length === 0 ? 1 : 0,
+        shares: 0,
+      };
+      if (meta.latestPriceEur > 0) {
+        setLocalNavs((prev) => ({
+          ...prev,
+          [newHolding.id]: meta.latestPriceEur,
+          [newHolding.symbol]: meta.latestPriceEur,
+        }));
+      }
+      updateActivePortfolio((p) => ({
+        ...p,
+        funds: [...p.funds, newHolding],
+      }));
+      setNotice(
+        `Añadido ${newHolding.shortName} (${meta.currency}${
+          meta.currency.toUpperCase() !== "EUR" ? " → EUR" : ""
+        }). Ajusta su peso % o pulsa «Normalizar».`,
+      );
+      setSearchResults([]);
+      setSearchQuery("");
+      setSearchOpen(false);
+    } catch (e) {
+      setErrorMsg(e instanceof Error ? e.message : `No se pudo añadir ${hit.symbol}.`);
+    } finally {
+      setAddingSymbol(null);
+    }
   };
 
   const handleSave = async () => {
-    if (!weightsValid) return;
+    if (!allPortfoliosValid) {
+      setErrorMsg("Revisa que los pesos objetivo sumen 100% en cada cartera.");
+      return;
+    }
     setSaving(true);
+    setErrorMsg(null);
     try {
-      const normalized = normalizeWeights(draft.funds);
-      const finalFunds =
-        autoDistribute && draft.contributions.totalContributedEur > 0
-          ? distributeSharesByWeights(
-              draft.contributions.totalContributedEur,
-              normalized,
-              latestNavByIsin,
-            )
-          : normalized;
-      const hasShares = finalFunds.some((f) => f.shares > 0);
+      const normalizedPortfolios = draft.portfolios.map((p) => {
+        const normalized = normalizeWeights(p.funds);
+        const funds =
+          p.id === activePf.id && autoDistribute && p.contributions.totalContributedEur > 0
+            ? distributeSharesByWeights(p.contributions.totalContributedEur, normalized, localNavs)
+            : normalized;
+        return { ...p, funds };
+      });
       await onSaveConfig({
         ...draft,
-        display: {
-          ...draft.display,
-          defaultMode:
-            !hadSharesInitially && hasShares && draft.contributions.totalContributedEur > 0
-              ? "eur"
-              : draft.display.defaultMode,
-        },
-        funds: finalFunds,
+        schemaVersion: 2,
+        portfolios: normalizedPortfolios,
       });
       onClose();
+    } catch (e) {
+      setErrorMsg(e instanceof Error ? e.message : "No se pudieron guardar los ajustes.");
     } finally {
       setSaving(false);
     }
@@ -207,10 +395,12 @@ export function SettingsSheet({
   const handleDriveConnect = async () => {
     setDriveBusy(true);
     setNotice(null);
+    setErrorMsg(null);
     try {
-      await onConnectDrive(clientId.trim(), folderId.trim() || DEFAULT_DRIVE_FOLDER_ID);
+      await onConnectDrive(clientId.trim() || undefined, clientSecret.trim() || undefined);
+      setNotice("Conectado a tu Google Drive privado (appDataFolder).");
     } catch (e) {
-      setNotice(e instanceof Error ? e.message : "No se pudo conectar con Google Drive.");
+      setErrorMsg(e instanceof Error ? e.message : "No se pudo conectar con Google Drive.");
     } finally {
       setDriveBusy(false);
     }
@@ -219,13 +409,40 @@ export function SettingsSheet({
   const handleDriveSync = async (direction: "auto" | "upload" | "download") => {
     setDriveBusy(true);
     setNotice(null);
+    setErrorMsg(null);
     try {
       await onSyncDrive(direction);
       setNotice("Sincronización completada.");
     } catch (e) {
-      setNotice(e instanceof Error ? e.message : "Error al sincronizar con Google Drive.");
+      setErrorMsg(e instanceof Error ? e.message : "Error al sincronizar con Google Drive.");
     } finally {
       setDriveBusy(false);
+    }
+  };
+
+  const handleExport = async () => {
+    setErrorMsg(null);
+    try {
+      const dest = await onExportJson(draft);
+      setNotice(`Copia exportada: ${dest}`);
+    } catch (e) {
+      setErrorMsg(e instanceof Error ? e.message : "Error exportando copia JSON.");
+    }
+  };
+
+  const handleImportFileChange = async (ev: React.ChangeEvent<HTMLInputElement>) => {
+    const file = ev.target.files?.[0];
+    ev.target.value = "";
+    if (!file) return;
+    setErrorMsg(null);
+    try {
+      const text = await file.text();
+      const imported = await onImportJson(text);
+      setDraft(cloneConfigV2(imported));
+      setEditingPortfolioId(imported.portfolios[0]!.id);
+      setNotice(`Importadas ${imported.portfolios.length} cartera(s) desde ${file.name}.`);
+    } catch (e) {
+      setErrorMsg(e instanceof Error ? e.message : "Archivo JSON no válido.");
     }
   };
 
@@ -235,7 +452,7 @@ export function SettingsSheet({
         <div className="sheet-header">
           <div className="sheet-title-wrap">
             <div className="sheet-title">Ajustes</div>
-            <div className="sheet-subtitle">v{appVersion} · portfolio.json v1</div>
+            <div className="sheet-subtitle">v{appVersion} · portfolio.json v2</div>
           </div>
           <button type="button" className="sheet-close-btn" onClick={onClose} aria-label="Cerrar ajustes">
             ×
@@ -285,6 +502,96 @@ export function SettingsSheet({
         <div className="sheet-body">
           {tab === "positions" && (
             <>
+              <div className="pf-selector-bar">
+                <select
+                  className="field-input"
+                  aria-label="Seleccionar cartera a editar"
+                  style={{ flex: 1, padding: "6px 8px" }}
+                  value={activePf.id}
+                  onChange={(e) => {
+                    setEditingPortfolioId(e.target.value);
+                    setNotice(null);
+                  }}
+                >
+                  {draft.portfolios.map((p) => (
+                    <option key={p.id} value={p.id} style={{ background: "#141416", color: "#fff" }}>
+                      {p.name}
+                    </option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  onClick={() => setNewPfOpen((prev) => !prev)}
+                >
+                  + Nueva
+                </button>
+                {draft.portfolios.length > 1 && (
+                  <button
+                    type="button"
+                    className="btn-secondary danger-ghost"
+                    onClick={handleDeletePortfolio}
+                    title="Eliminar esta cartera"
+                    aria-label="Eliminar esta cartera"
+                  >
+                    ×
+                  </button>
+                )}
+              </div>
+
+              {newPfOpen && (
+                <div className="info-box" style={{ display: "flex", flexDirection: "column", gap: "7px" }}>
+                  <input
+                    type="text"
+                    className="field-input"
+                    placeholder="Nombre (ej. Renta Fija, Familia...)"
+                    maxLength={40}
+                    value={newPfName}
+                    onChange={(e) => setNewPfName(e.target.value)}
+                  />
+                  <div className="segmented-mini" style={{ width: "fit-content" }}>
+                    <button
+                      type="button"
+                      className={newPfTemplate === "vanguard" ? "active" : ""}
+                      onClick={() => setNewPfTemplate("vanguard")}
+                    >
+                      Plantilla 5 Vanguard
+                    </button>
+                    <button
+                      type="button"
+                      className={newPfTemplate === "empty" ? "active" : ""}
+                      onClick={() => setNewPfTemplate("empty")}
+                    >
+                      Vacía
+                    </button>
+                  </div>
+                  <div style={{ display: "flex", gap: "6px" }}>
+                    <button type="button" className="btn-primary" onClick={handleCreatePortfolio}>
+                      Crear cartera
+                    </button>
+                    <button type="button" className="btn-secondary" onClick={() => setNewPfOpen(false)}>
+                      Cancelar
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              <div className="field-group">
+                <label className="field-label" htmlFor="active-pf-name">
+                  Nombre de la cartera
+                </label>
+                <input
+                  id="active-pf-name"
+                  type="text"
+                  className="field-input"
+                  maxLength={40}
+                  value={activePf.name}
+                  onChange={(e) =>
+                    updateActivePortfolio((p) => ({ ...p, name: e.target.value }))
+                  }
+                />
+              </div>
+
               <div className="field-group">
                 <label className="field-label" htmlFor="total-contributed">
                   <span>Capital total aportado (€)</span>
@@ -298,39 +605,39 @@ export function SettingsSheet({
                   min="0"
                   step="any"
                   className="field-input num"
-                  value={draft.contributions.totalContributedEur || ""}
+                  value={activePf.contributions.totalContributedEur || ""}
                   placeholder="Ej. 25000"
                   onChange={(e) => handleCapitalChange(e.target.value)}
                 />
-                <div className="control-row-hint">
-                  Al introducir el capital total, las participaciones se calculan según el peso de cada fondo.
-                </div>
               </div>
 
               <div>
                 <div className="field-label" style={{ marginBottom: "6px" }}>
-                  <span>Distribución de la cartera</span>
+                  <span>Activos ({activePf.funds.length})</span>
                   <span className={`validation-badge num ${weightsValid ? "ok" : "err"}`}>
                     {weightSumPct.toFixed(1).replace(".", ",")}%
                   </span>
                 </div>
 
-                <div className="holding-cols-head">
-                  <span>Fondo</span>
-                  <span>Peso %</span>
-                  <span>Posición €</span>
-                  <span>Particip.</span>
-                </div>
+                {activePf.funds.length > 0 && (
+                  <div className="holding-cols-head-v2">
+                    <span>Activo</span>
+                    <span>Peso %</span>
+                    <span>Pos. €</span>
+                    <span>Particip.</span>
+                    <span />
+                  </div>
+                )}
 
-                {draft.funds.map((f, idx) => {
-                  const def = getFundByIsin(f.isin);
-                  const nav = latestNavByIsin[f.isin] ?? 0;
+                {activePf.funds.map((f, idx) => {
+                  const nav = navForHolding(f);
                   const positionEur = f.shares * nav;
+                  const fxNote = f.currency && f.currency.toUpperCase() !== "EUR" ? ` · ${f.currency}→€` : "";
                   return (
-                    <div key={f.isin} className="holding-edit-row">
+                    <div key={f.id} className="holding-edit-row-v2">
                       <div style={{ minWidth: 0 }}>
-                        <div className="name">{def?.shortName ?? f.isin}</div>
-                        <div className="mini-label">{def?.category ?? f.isin}</div>
+                        <div className="name">{f.shortName}</div>
+                        <div className="mini-label">{f.category}{fxNote}</div>
                       </div>
                       <input
                         type="number"
@@ -338,7 +645,7 @@ export function SettingsSheet({
                         max="100"
                         step="0.1"
                         className="field-input compact num"
-                        aria-label={`Peso objetivo ${def?.shortName ?? f.isin}`}
+                        aria-label={`Peso objetivo ${f.shortName}`}
                         value={Number((f.targetWeight * 100).toFixed(2))}
                         onChange={(e) => updateFundField(idx, "targetWeight", e.target.value)}
                       />
@@ -350,51 +657,110 @@ export function SettingsSheet({
                         min="0"
                         step="any"
                         className="field-input compact num"
-                        aria-label={`Participaciones ${def?.shortName ?? f.isin}`}
+                        aria-label={`Participaciones ${f.shortName}`}
                         value={f.shares === 0 ? "" : Number(f.shares.toFixed(4))}
                         placeholder="0"
                         onChange={(e) => updateFundField(idx, "shares", e.target.value)}
                       />
+                      <button
+                        type="button"
+                        className="row-del-btn"
+                        disabled={activePf.funds.length <= 1}
+                        onClick={() => handleRemoveFund(idx)}
+                        title={`Quitar ${f.shortName}`}
+                        aria-label={`Quitar ${f.shortName}`}
+                      >
+                        ×
+                      </button>
                     </div>
                   );
                 })}
               </div>
 
               <div style={{ display: "flex", gap: "6px", flexWrap: "wrap" }}>
-                {!weightsValid && (
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  onClick={() => setSearchOpen((prev) => !prev)}
+                >
+                  + Añadir fondo / ETF
+                </button>
+                {!weightsValid && activePf.funds.length > 0 && (
                   <button type="button" className="btn-secondary" onClick={handleNormalize}>
-                    Normalizar a 100%
+                    Normalizar 100%
                   </button>
                 )}
                 <button
                   type="button"
                   className="btn-secondary"
-                  disabled={draft.contributions.totalContributedEur <= 0}
+                  disabled={activePf.contributions.totalContributedEur <= 0 || activePf.funds.length === 0}
                   onClick={handleDistributeNow}
                 >
-                  Distribuir por pesos
+                  Distribuir
                 </button>
                 <button type="button" className="btn-secondary" onClick={handleClearPositions}>
                   Limpiar €
                 </button>
               </div>
+
+              {searchOpen && (
+                <div className="info-box" style={{ display: "flex", flexDirection: "column", gap: "7px" }}>
+                  <div className="field-label">
+                    <span>Buscar en Yahoo Finance (ISIN, nombre o ticker)</span>
+                  </div>
+                  <div style={{ display: "flex", gap: "5px" }}>
+                    <input
+                      type="text"
+                      className="field-input"
+                      placeholder="Ej. IE00B03HD191, VWCE, AAPL"
+                      value={searchQuery}
+                      onChange={(e) => setSearchQuery(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") {
+                          e.preventDefault();
+                          void handleRunSearch();
+                        }
+                      }}
+                    />
+                    <button
+                      type="button"
+                      className="btn-primary"
+                      disabled={searchBusy || searchQuery.trim().length < 2}
+                      onClick={() => void handleRunSearch()}
+                    >
+                      {searchBusy ? "…" : "Buscar"}
+                    </button>
+                  </div>
+                  {searchResults.length > 0 && (
+                    <div className="search-results-list">
+                      {searchResults.map((hit) => (
+                        <button
+                          key={hit.symbol}
+                          type="button"
+                          className="search-result-row"
+                          disabled={addingSymbol !== null}
+                          onClick={() => void handleAddSearchHit(hit)}
+                        >
+                          <div style={{ minWidth: 0, textAlign: "left" }}>
+                            <div className="search-result-name">{hit.name}</div>
+                            <div className="search-result-meta">
+                              {hit.symbol} · {hit.quoteType} {hit.exchange ? `· ${hit.exchange}` : ""}
+                            </div>
+                          </div>
+                          <span className="search-add-pill">
+                            {addingSymbol === hit.symbol ? "…" : "Añadir"}
+                          </span>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
             </>
           )}
 
           {tab === "appearance" && (
             <>
-              <div className="field-group">
-                <label className="field-label" htmlFor="portfolio-name">Nombre del widget</label>
-                <input
-                  id="portfolio-name"
-                  type="text"
-                  className="field-input"
-                  maxLength={40}
-                  value={draft.portfolioName}
-                  onChange={(e) => setDraft((prev) => ({ ...prev, portfolioName: e.target.value }))}
-                />
-              </div>
-
               <div className="control-row">
                 <div>
                   <div className="control-row-label">Vista inicial</div>
@@ -525,7 +891,9 @@ export function SettingsSheet({
           {tab === "drive" && (
             <>
               <div className="info-box">
-                <strong>Fondos/portfolio.json</strong>
+                <strong>Google Drive privado (appDataFolder)</strong>
+                <br />
+                Cada familiar inicia sesión con <strong>su propia cuenta de Google</strong>. Los datos se guardan en un espacio oculto y aislado: nadie ve las carteras de los demás.
                 <br />
                 Estado: {driveStatus.connected ? "Conectado" : "Solo local (offline-first)"}
                 {driveStatus.email ? ` · ${driveStatus.email}` : ""}
@@ -543,42 +911,15 @@ export function SettingsSheet({
                 ) : null}
               </div>
 
-              <div className="field-group">
-                <label className="field-label" htmlFor="gdrive-client-id">
-                  OAuth Client ID (Desktop app)
-                </label>
-                <input
-                  id="gdrive-client-id"
-                  type="text"
-                  className="field-input"
-                  placeholder="xxxxxx.apps.googleusercontent.com"
-                  value={clientId}
-                  onChange={(e) => setClientId(e.target.value)}
-                />
-              </div>
-
-              <div className="field-group">
-                <label className="field-label" htmlFor="gdrive-folder-id">
-                  ID de carpeta Fondos/
-                </label>
-                <input
-                  id="gdrive-folder-id"
-                  type="text"
-                  className="field-input"
-                  value={folderId}
-                  onChange={(e) => setFolderId(e.target.value)}
-                />
-              </div>
-
               <div style={{ display: "flex", gap: "6px", flexWrap: "wrap" }}>
                 {!driveStatus.connected ? (
                   <button
                     type="button"
                     className="btn-primary"
-                    disabled={driveBusy || clientId.trim().length < 8}
+                    disabled={driveBusy || (!driveStatus.hasEmbeddedOauth && clientId.trim().length < 8)}
                     onClick={() => void handleDriveConnect()}
                   >
-                    {driveBusy ? "Conectando..." : "Conectar Google Drive"}
+                    {driveBusy ? "Conectando..." : "Conectar con Google"}
                   </button>
                 ) : (
                   <>
@@ -618,8 +959,77 @@ export function SettingsSheet({
                 )}
               </div>
 
+              {!driveStatus.connected && (
+                <div>
+                  <button
+                    type="button"
+                    className="oauth-collapse-toggle"
+                    onClick={() => setOauthExpanded((prev) => !prev)}
+                  >
+                    {oauthExpanded ? "▾" : "▸"} Credenciales OAuth de escritorio{" "}
+                    {driveStatus.hasEmbeddedOauth ? "(preconfiguradas)" : "(opcional / manual)"}
+                  </button>
+                  {oauthExpanded && (
+                    <div style={{ display: "flex", flexDirection: "column", gap: "8px", marginTop: "6px" }}>
+                      <div className="field-group">
+                        <label className="field-label" htmlFor="gdrive-client-id">
+                          OAuth Client ID (Desktop app)
+                        </label>
+                        <input
+                          id="gdrive-client-id"
+                          type="text"
+                          className="field-input"
+                          placeholder="xxxxxx.apps.googleusercontent.com"
+                          value={clientId}
+                          onChange={(e) => setClientId(e.target.value)}
+                        />
+                      </div>
+                      <div className="field-group">
+                        <label className="field-label" htmlFor="gdrive-client-secret">
+                          OAuth Client Secret (si Google lo exige)
+                        </label>
+                        <input
+                          id="gdrive-client-secret"
+                          type="password"
+                          className="field-input"
+                          placeholder="Guardado solo en local (%APPDATA%)"
+                          value={clientSecret}
+                          onChange={(e) => setClientSecret(e.target.value)}
+                        />
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              <div className="info-box" style={{ display: "flex", flexDirection: "column", gap: "7px" }}>
+                <strong>Copia local (sin nube)</strong>
+                <span style={{ fontSize: "10.5px" }}>
+                  Exporta o importa tus carteras como <code>portfolio.json</code> para pasarlas al móvil Android o hacer respaldo.
+                </span>
+                <div style={{ display: "flex", gap: "6px", flexWrap: "wrap" }}>
+                  <button type="button" className="btn-secondary" onClick={() => void handleExport()}>
+                    Exportar JSON
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    onClick={() => fileInputRef.current?.click()}
+                  >
+                    Importar JSON
+                  </button>
+                  <input
+                    ref={fileInputRef}
+                    type="file"
+                    accept=".json,application/json"
+                    style={{ display: "none" }}
+                    onChange={(e) => void handleImportFileChange(e)}
+                  />
+                </div>
+              </div>
+
               <div className="info-box" style={{ fontSize: "10px" }}>
-                Guía gratuita paso a paso (3 min) disponible en <strong>docs/google-drive-setup.md</strong>. Scope mínimo: <code>drive.file</code>.
+                Guía gratuita (3 min) para activar <code>drive.appdata</code> en tu Google Cloud Console: <strong>docs/google-drive-setup.md</strong>.
               </div>
             </>
           )}
@@ -756,6 +1166,11 @@ export function SettingsSheet({
             </>
           )}
 
+          {errorMsg && (
+            <div className="info-box" style={{ borderColor: "rgba(255, 69, 58, 0.35)", color: "var(--apple-red)" }}>
+              {errorMsg}
+            </div>
+          )}
           {notice && (
             <div className="info-box" style={{ borderColor: "rgba(48, 209, 88, 0.3)", color: "var(--apple-green)" }}>
               {notice}
@@ -767,7 +1182,12 @@ export function SettingsSheet({
           <button type="button" className="btn-secondary" onClick={onClose}>
             Cancelar
           </button>
-          <button type="button" className="btn-primary" disabled={!weightsValid || saving} onClick={() => void handleSave()}>
+          <button
+            type="button"
+            className="btn-primary"
+            disabled={!allPortfoliosValid || saving}
+            onClick={() => void handleSave()}
+          >
             {saving ? "Guardando..." : "Guardar"}
           </button>
         </div>

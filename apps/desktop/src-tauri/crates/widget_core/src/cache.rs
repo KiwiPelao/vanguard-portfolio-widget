@@ -1,5 +1,6 @@
 use crate::types::{
-    DriveTokens, NavCacheFile, PortfolioConfigV1, WidgetError, WindowGeometry, CACHE_TTL_SECONDS,
+    parse_or_migrate_config, DriveTokens, NavCacheFile, PortfolioConfigV2, WidgetError,
+    WindowGeometry, CACHE_TTL_SECONDS,
 };
 use chrono::{DateTime, Utc};
 use std::fs;
@@ -36,6 +37,10 @@ impl LocalStorage {
         self.base_dir.join("portfolio.backup.json")
     }
 
+    pub fn config_v1_backup_path(&self) -> PathBuf {
+        self.base_dir.join("portfolio.v1.backup.json")
+    }
+
     pub fn drive_tokens_path(&self) -> PathBuf {
         self.base_dir.join("drive_tokens.json")
     }
@@ -64,28 +69,28 @@ impl LocalStorage {
         false
     }
 
-    pub fn load_config(&self) -> PortfolioConfigV1 {
+    pub fn load_config(&self) -> PortfolioConfigV2 {
         if let Ok(content) = fs::read_to_string(self.config_path()) {
-            if let Ok(mut cfg) = serde_json::from_str::<PortfolioConfigV1>(&content) {
-                if cfg.updated_at == "2026-12-31T14:51:00Z"
-                    && cfg.display.window_mode == "desktop_pinned"
-                {
-                    cfg.display.window_mode = "normal".to_string();
+            if let Ok((cfg, migrated_from_v1)) = parse_or_migrate_config(&content) {
+                if migrated_from_v1 {
+                    let _ = self.ensure_dir();
+                    let _ = fs::write(self.config_v1_backup_path(), &content);
+                    let _ = self.save_config(&cfg);
                 }
                 return cfg;
             }
         }
-        PortfolioConfigV1::default()
+        PortfolioConfigV2::default()
     }
 
-    pub fn save_config(&self, cfg: &PortfolioConfigV1) -> Result<(), WidgetError> {
+    pub fn save_config(&self, cfg: &PortfolioConfigV2) -> Result<(), WidgetError> {
         self.ensure_dir()?;
         let json = serde_json::to_string_pretty(cfg)?;
         fs::write(self.config_path(), json)?;
         Ok(())
     }
 
-    pub fn backup_config(&self, cfg: &PortfolioConfigV1) -> Result<(), WidgetError> {
+    pub fn backup_config(&self, cfg: &PortfolioConfigV2) -> Result<(), WidgetError> {
         self.ensure_dir()?;
         let json = serde_json::to_string_pretty(cfg)?;
         fs::write(self.config_backup_path(), json)?;
@@ -127,9 +132,9 @@ impl LocalStorage {
 
 /// Resolves local-vs-remote conflicts using ISO-8601 `updated_at` (last-write-wins).
 pub fn resolve_config_conflict<'a>(
-    local: &'a PortfolioConfigV1,
-    remote: &'a PortfolioConfigV1,
-) -> (&'static str, &'a PortfolioConfigV1) {
+    local: &'a PortfolioConfigV2,
+    remote: &'a PortfolioConfigV2,
+) -> (&'static str, &'a PortfolioConfigV2) {
     let l_ts = DateTime::parse_from_rfc3339(&local.updated_at).ok();
     let r_ts = DateTime::parse_from_rfc3339(&remote.updated_at).ok();
     match (l_ts, r_ts) {
@@ -162,12 +167,41 @@ mod tests {
 
     #[test]
     fn resolves_drive_conflict_by_updated_at() {
-        let mut local = PortfolioConfigV1::default();
-        let mut remote = PortfolioConfigV1::default();
+        let mut local = PortfolioConfigV2::default();
+        let mut remote = PortfolioConfigV2::default();
         local.updated_at = "2026-12-30T10:00:00Z".to_string();
         remote.updated_at = "2026-12-31T12:00:00Z".to_string();
         let (winner, chosen) = resolve_config_conflict(&local, &remote);
         assert_eq!(winner, "remote");
         assert_eq!(chosen.updated_at, remote.updated_at);
+    }
+
+    #[test]
+    fn migrates_legacy_v1_config_losslessly() {
+        let v1_json = r#"{
+            "schemaVersion": 1,
+            "updatedAt": "2026-12-31T14:51:00Z",
+            "portfolioName": "Mi Cartera Familiar",
+            "currency": "EUR",
+            "display": {
+                "defaultMode": "eur",
+                "defaultRange": "1A",
+                "backgroundOpacity": 0.95,
+                "windowMode": "desktop_pinned",
+                "lockedPosition": false
+            },
+            "contributions": { "totalContributedEur": 25000.0 },
+            "funds": [
+                { "isin": "IE00BFPM9V94", "targetWeight": 1.0, "shares": 40.5 }
+            ]
+        }"#;
+        let (cfg, migrated) = parse_or_migrate_config(v1_json).unwrap();
+        assert!(migrated);
+        assert_eq!(cfg.schema_version, 2);
+        assert_eq!(cfg.display.window_mode, "normal");
+        assert_eq!(cfg.portfolios[0].name, "Mi Cartera Familiar");
+        assert_eq!(cfg.portfolios[0].contributions.total_contributed_eur, 25000.0);
+        assert_eq!(cfg.portfolios[0].funds[0].shares, 40.5);
+        assert_eq!(cfg.portfolios[0].funds[0].symbol, "0P00011HBK.F");
     }
 }

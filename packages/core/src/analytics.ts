@@ -1,5 +1,13 @@
 import { getFundByIsin } from "./funds.ts";
-import type { FundHoldingConfig, PortfolioConfigV1, TimeRange } from "./schema.ts";
+import {
+  migrateConfigToV2,
+  resolveEffectivePortfolio,
+  type AssetHoldingConfig,
+  type PortfolioConfigV1,
+  type PortfolioConfigV2,
+  type PortfolioEntry,
+  type TimeRange,
+} from "./schema.ts";
 
 export interface NavPoint {
   date: string; // YYYY-MM-DD
@@ -10,6 +18,7 @@ export interface FundNavSeries {
   isin: string;
   source: string;
   symbol?: string;
+  nativeCurrency?: string;
   isStale?: boolean;
   points: NavPoint[];
 }
@@ -35,15 +44,19 @@ export interface FundSparklinePoint {
 }
 
 export interface FundAnalytics {
-  isin: string;
+  id: string;
+  symbol: string;
+  isin: string | null;
   shortName: string;
   fullName: string;
   category: string;
+  currency: string;
+  hasFactsheet: boolean;
   targetWeight: number;
   realWeight: number | null;
   weightDriftPct: number | null; // real% - target%
   shares: number;
-  ocf: number;
+  ocf: number | null;
   latestNav: number;
   lastNavDate: string;
   dailyReturnPct: number;
@@ -59,7 +72,7 @@ export interface PortfolioSummaryAnalytics {
   range: TimeRange;
   lastNavDate: string;
   baseDate: string;
-  weightedOcf: number;
+  weightedOcf: number | null;
   hasRealPositions: boolean;
   periodReturnPct: number;
   dailyReturnPct: number;
@@ -69,6 +82,8 @@ export interface PortfolioSummaryAnalytics {
   totalContributedEur: number;
   totalGainEur: number | null;
   totalGainPct: number | null;
+  missingAssetIds: string[];
+  hiddenCount: number;
   chartPoints: PortfolioChartPoint[];
   funds: FundAnalytics[];
 }
@@ -78,39 +93,55 @@ function normalizeDateKey(raw: string): string {
 }
 
 /**
- * Aligns daily NAV series across all requested ISINs using LOCF
+ * Looks up a NAV series by holding id, Yahoo symbol, or ISIN for full backward
+ * compatibility with snapshot/cache entries keyed by ISIN.
+ */
+export function findSeriesForHolding(
+  seriesMap: NavSeriesMap,
+  holding: Pick<AssetHoldingConfig, "id" | "symbol" | "isin">,
+): FundNavSeries | undefined {
+  return (
+    seriesMap[holding.id] ??
+    seriesMap[holding.symbol] ??
+    seriesMap[holding.symbol.toUpperCase()] ??
+    (holding.isin ? seriesMap[holding.isin] : undefined)
+  );
+}
+
+/**
+ * Aligns daily NAV series across all requested keys using LOCF
  * (Last Observation Carried Forward) starting from the latest first
  * observation among all funds so every series has a valid price on every date.
  */
 export function alignSeriesLOCF(
   seriesMap: NavSeriesMap,
-  isins: readonly string[],
+  keys: readonly string[],
 ): AlignedNavMatrix {
-  const cleanedByIsin: Record<string, Map<string, number>> = {};
+  const cleanedByKey: Record<string, Map<string, number>> = {};
   const allDatesSet = new Set<string>();
   let commonStartDate = "";
 
-  for (const isin of isins) {
-    const series = seriesMap[isin];
+  for (const key of keys) {
+    const series = seriesMap[key];
     if (!series || series.points.length === 0) {
-      throw new Error(`Faltan datos NAV para el fondo ${isin}.`);
+      throw new Error(`Faltan datos NAV para el fondo ${key}.`);
     }
     const map = new Map<string, number>();
     for (const pt of series.points) {
       if (Number.isFinite(pt.nav) && pt.nav > 0) {
-        const key = normalizeDateKey(pt.date);
-        map.set(key, pt.nav);
+        const dKey = normalizeDateKey(pt.date);
+        map.set(dKey, pt.nav);
       }
     }
     const sortedKeys = Array.from(map.keys()).sort();
     if (sortedKeys.length === 0) {
-      throw new Error(`Serie NAV vacía o inválida para ${isin}.`);
+      throw new Error(`Serie NAV vacía o inválida para ${key}.`);
     }
     const firstDate = sortedKeys[0]!;
     if (commonStartDate === "" || firstDate > commonStartDate) {
       commonStartDate = firstDate;
     }
-    cleanedByIsin[isin] = map;
+    cleanedByKey[key] = map;
     for (const d of sortedKeys) {
       allDatesSet.add(d);
     }
@@ -121,12 +152,11 @@ export function alignSeriesLOCF(
     .sort();
 
   const navsByIsin: Record<string, number[]> = {};
-  for (const isin of isins) {
-    const map = cleanedByIsin[isin]!;
+  for (const key of keys) {
+    const map = cleanedByKey[key]!;
     const out: number[] = [];
     let lastKnown: number | undefined;
 
-    // Seed lastKnown with the most recent NAV on or before commonStartDate
     for (const [d, v] of Array.from(map.entries()).sort((a, b) => a[0].localeCompare(b[0]))) {
       if (d <= commonStartDate) {
         lastKnown = v;
@@ -141,11 +171,11 @@ export function alignSeriesLOCF(
         lastKnown = exact;
       }
       if (lastKnown === undefined) {
-        throw new Error(`No hay observación previa para ${isin} en ${d}.`);
+        throw new Error(`No hay observación previa para ${key} en ${d}.`);
       }
       out.push(lastKnown);
     }
-    navsByIsin[isin] = out;
+    navsByIsin[key] = out;
   }
 
   return { dates, navsByIsin };
@@ -217,20 +247,53 @@ export function resolveRangeStartIndex(alignedDates: readonly string[], range: T
   return anchorIdx;
 }
 
+function isPortfolioEntry(value: unknown): value is PortfolioEntry {
+  return Boolean(value) && typeof value === "object" && !("schemaVersion" in (value as object));
+}
+
 /**
- * Computes full portfolio + per-fund analytics for the active timeframe.
+ * Computes full portfolio + per-asset analytics for the active timeframe.
+ * Accepts PortfolioConfigV2, legacy PortfolioConfigV1, or a single PortfolioEntry.
  */
 export function computePortfolioAnalytics(
   seriesMap: NavSeriesMap,
-  config: PortfolioConfigV1,
+  configOrEntry: PortfolioConfigV2 | PortfolioConfigV1 | PortfolioEntry,
   range: TimeRange,
+  portfolioId?: string,
 ): PortfolioSummaryAnalytics {
-  const holdings = config.funds;
-  const isins = holdings.map((h) => h.isin);
-  const weightSum = holdings.reduce((acc, h) => acc + h.targetWeight, 0) || 1;
-  const weights = holdings.map((h) => h.targetWeight / weightSum);
+  const entry: PortfolioEntry = isPortfolioEntry(configOrEntry)
+    ? configOrEntry
+    : resolveEffectivePortfolio(migrateConfigToV2(configOrEntry), portfolioId).entry;
 
-  const aligned = alignSeriesLOCF(seriesMap, isins);
+  const nonZeroHoldings = entry.funds.filter((h) => h.targetWeight > 0 || h.shares > 0);
+  const activePool = nonZeroHoldings.length > 0 ? nonZeroHoldings : entry.funds;
+  const hiddenCount = entry.funds.length - activePool.length;
+
+  const missingAssetIds: string[] = [];
+  const availableHoldings: AssetHoldingConfig[] = [];
+  const normalizedSeriesMap: NavSeriesMap = {};
+
+  for (const h of activePool) {
+    const series = findSeriesForHolding(seriesMap, h);
+    if (series && series.points.length > 0) {
+      availableHoldings.push(h);
+      normalizedSeriesMap[h.id] = series;
+    } else {
+      missingAssetIds.push(h.id);
+    }
+  }
+
+  if (availableHoldings.length === 0) {
+    throw new Error("Faltan datos NAV para los activos de la cartera.");
+  }
+
+  const keys = availableHoldings.map((h) => h.id);
+  const weightSum = availableHoldings.reduce((acc, h) => acc + Math.max(0, h.targetWeight), 0);
+  const weights = availableHoldings.map((h) =>
+    weightSum > 0 ? Math.max(0, h.targetWeight) / weightSum : 1 / availableHoldings.length,
+  );
+
+  const aligned = alignSeriesLOCF(normalizedSeriesMap, keys);
   const { dates, navsByIsin } = aligned;
   const n = dates.length;
   const startIdx = resolveRangeStartIndex(dates, range);
@@ -241,8 +304,8 @@ export function computePortfolioAnalytics(
   const indexSeries: number[] = new Array(n).fill(100);
   for (let t = startIdx + 1; t < n; t++) {
     let weightedDailyReturn = 0;
-    for (let i = 0; i < isins.length; i++) {
-      const arr = navsByIsin[isins[i]!]!;
+    for (let i = 0; i < keys.length; i++) {
+      const arr = navsByIsin[keys[i]!]!;
       const prev = arr[t - 1]!;
       const curr = arr[t]!;
       weightedDailyReturn += weights[i]! * (curr / prev - 1);
@@ -253,21 +316,21 @@ export function computePortfolioAnalytics(
   // Last-close 1D return for model portfolio
   let modelDailyReturnPct = 0;
   if (n >= 2) {
-    for (let i = 0; i < isins.length; i++) {
-      const arr = navsByIsin[isins[i]!]!;
+    for (let i = 0; i < keys.length; i++) {
+      const arr = navsByIsin[keys[i]!]!;
       const prev = arr[n - 2]!;
       const curr = arr[n - 1]!;
       modelDailyReturnPct += weights[i]! * (curr / prev - 1) * 100;
     }
   }
 
-  const hasRealPositions = holdings.some((h) => h.shares > 0);
+  const hasRealPositions = availableHoldings.some((h) => h.shares > 0);
   const eurSeries: number[] = hasRealPositions ? new Array(n).fill(0) : [];
   if (hasRealPositions) {
     for (let t = 0; t < n; t++) {
       let sum = 0;
-      for (let i = 0; i < isins.length; i++) {
-        sum += holdings[i]!.shares * navsByIsin[isins[i]!]![t]!;
+      for (let i = 0; i < keys.length; i++) {
+        sum += availableHoldings[i]!.shares * navsByIsin[keys[i]!]![t]!;
       }
       eurSeries[t] = sum;
     }
@@ -287,7 +350,6 @@ export function computePortfolioAnalytics(
       ? totalValueEur - prevEurValue
       : null;
 
-  // Use real holding-weighted return for daily pill when shares exist & base > 0
   const effectiveDailyReturnPct =
     hasRealPositions && prevEurValue !== null && prevEurValue > 0 && dailyDeltaEur !== null
       ? (dailyDeltaEur / prevEurValue) * 100
@@ -295,7 +357,7 @@ export function computePortfolioAnalytics(
 
   const periodReturnPct = indexSeries[n - 1]! - 100;
 
-  const totalContributedEur = config.contributions.totalContributedEur;
+  const totalContributedEur = entry.contributions.totalContributedEur;
   const totalGainEur =
     hasRealPositions && totalValueEur !== null && totalContributedEur > 0
       ? totalValueEur - totalContributedEur
@@ -316,24 +378,28 @@ export function computePortfolioAnalytics(
     });
   }
 
-  let weightedOcf = 0;
-  const funds: FundAnalytics[] = holdings.map((holding, i) => {
-    const def = getFundByIsin(holding.isin);
-    const series = seriesMap[holding.isin]!;
-    const navs = navsByIsin[holding.isin]!;
+  let ocfWeightSum = 0;
+  let ocfKnownWeight = 0;
+  const funds: FundAnalytics[] = availableHoldings.map((holding, i) => {
+    const def = holding.isin ? getFundByIsin(holding.isin) : undefined;
+    const series = normalizedSeriesMap[holding.id]!;
+    const navs = navsByIsin[holding.id]!;
     const baseNav = navs[startIdx]!;
     const latestNav = navs[n - 1]!;
     const prevNav = n >= 2 ? navs[n - 2]! : latestNav;
-    const ocf = def?.factsheet.ocf ?? 0;
-    weightedOcf += weights[i]! * ocf;
+    const ocf = holding.ocf ?? def?.factsheet.ocf ?? null;
+    if (ocf !== null) {
+      ocfWeightSum += weights[i]! * ocf;
+      ocfKnownWeight += weights[i]!;
+    }
 
     const fundDailyReturnPct = prevNav > 0 ? (latestNav / prevNav - 1) * 100 : 0;
     const fundPeriodReturnPct = baseNav > 0 ? (latestNav / baseNav - 1) * 100 : 0;
 
-    // Raw last date reported by the fund itself (before LOCF)
-    const rawLastDate = series.points.length > 0
-      ? normalizeDateKey(series.points[series.points.length - 1]!.date)
-      : lastNavDate;
+    const rawLastDate =
+      series.points.length > 0
+        ? normalizeDateKey(series.points[series.points.length - 1]!.date)
+        : lastNavDate;
 
     const valueEur = hasRealPositions ? holding.shares * latestNav : null;
     const baseValueEur = hasRealPositions ? holding.shares * baseNav : null;
@@ -343,8 +409,7 @@ export function computePortfolioAnalytics(
       hasRealPositions && totalValueEur !== null && totalValueEur > 0 && valueEur !== null
         ? valueEur / totalValueEur
         : null;
-    const weightDriftPct =
-      realWeight !== null ? (realWeight - weights[i]!) * 100 : null;
+    const weightDriftPct = realWeight !== null ? (realWeight - weights[i]!) * 100 : null;
 
     const sparkline: FundSparklinePoint[] = [];
     for (let t = startIdx; t < n; t++) {
@@ -357,10 +422,14 @@ export function computePortfolioAnalytics(
     }
 
     return {
-      isin: holding.isin,
-      shortName: def?.shortName ?? holding.isin,
-      fullName: def?.fullName ?? holding.isin,
-      category: def?.category ?? "Fondo Indexado",
+      id: holding.id,
+      symbol: holding.symbol,
+      isin: holding.isin ?? def?.isin ?? null,
+      shortName: holding.shortName || def?.shortName || holding.symbol,
+      fullName: holding.name || def?.fullName || holding.symbol,
+      category: holding.category || def?.category || "Activo",
+      currency: series.nativeCurrency ?? holding.currency ?? "EUR",
+      hasFactsheet: Boolean(def),
       targetWeight: weights[i]!,
       realWeight,
       weightDriftPct,
@@ -378,6 +447,8 @@ export function computePortfolioAnalytics(
     };
   });
 
+  const weightedOcf = ocfKnownWeight > 0 ? ocfWeightSum / ocfKnownWeight : null;
+
   return {
     range,
     lastNavDate,
@@ -392,13 +463,15 @@ export function computePortfolioAnalytics(
     totalContributedEur,
     totalGainEur,
     totalGainPct,
+    missingAssetIds,
+    hiddenCount,
     chartPoints,
     funds,
   };
 }
 
 /**
- * Downsamples a chart series evenly while preserving first, last, min, and max indices.
+ * Downsamples a chart series evenly while preserving first and last indices.
  */
 export function downsamplePoints<T>(points: readonly T[], maxPoints: number): T[] {
   if (points.length <= maxPoints || maxPoints < 4) return points.slice();
@@ -412,14 +485,16 @@ export function downsamplePoints<T>(points: readonly T[], maxPoints: number): T[
 }
 
 /**
- * Distributes a total EUR capital contribution across funds according to their
+ * Distributes a total EUR capital contribution across assets according to their
  * target weights and latest official EUR NAVs.
  */
-export function distributeSharesByWeights(
+export function distributeSharesByWeights<
+  T extends { id?: string; symbol?: string; isin?: string | null; targetWeight: number; shares: number },
+>(
   totalCapitalEur: number,
-  funds: readonly FundHoldingConfig[],
-  latestNavByIsin: Readonly<Record<string, number>>,
-): FundHoldingConfig[] {
+  funds: readonly T[],
+  latestNavById: Readonly<Record<string, number>>,
+): T[] {
   const safeCapital = Number.isFinite(totalCapitalEur) && totalCapitalEur > 0 ? totalCapitalEur : 0;
   if (safeCapital <= 0) {
     return funds.map((f) => ({ ...f, shares: 0 }));
@@ -431,7 +506,11 @@ export function distributeSharesByWeights(
   return funds.map((f) => {
     const normalizedWeight = Math.max(0, f.targetWeight) / weightSum;
     const allocatedEur = safeCapital * normalizedWeight;
-    const nav = latestNavByIsin[f.isin] ?? 0;
+    const nav =
+      (f.id ? latestNavById[f.id] : undefined) ??
+      (f.symbol ? latestNavById[f.symbol] : undefined) ??
+      (f.isin ? latestNavById[f.isin] : undefined) ??
+      0;
     const shares = nav > 0 ? Number((allocatedEur / nav).toFixed(6)) : 0;
     return { ...f, shares };
   });
@@ -475,4 +554,3 @@ export function computeRangeDelta(start: RangePointInput, end: RangePointInput):
     isPositive: returnPct >= -0.0005,
   };
 }
-

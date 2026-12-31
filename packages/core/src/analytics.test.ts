@@ -153,6 +153,65 @@ describe("computePortfolioAnalytics", () => {
     expect(res.funds[0]?.realWeight).toBeCloseTo(6000 / 10400, 5);
     expect(res.funds[0]?.weightDriftPct).toBeCloseTo((6000 / 10400 - 0.44) * 100, 3);
   });
+
+  it("hides funds with 0% weight and 0 shares and supports custom non-Vanguard assets", () => {
+    const entry = {
+      id: "pf-custom",
+      name: "Familia ETF",
+      currency: "EUR" as const,
+      contributions: { totalContributedEur: 5000 },
+      funds: [
+        {
+          id: "VWCE.DE",
+          symbol: "VWCE.DE",
+          isin: null,
+          name: "Vanguard FTSE All-World UCITS ETF",
+          shortName: "VWCE",
+          category: "ETF",
+          currency: "USD",
+          ocf: null,
+          targetWeight: 1,
+          shares: 40,
+        },
+        {
+          id: "IE00BFPM9P35",
+          symbol: "0P00011HBN.F",
+          isin: "IE00BFPM9P35",
+          name: "Japón",
+          shortName: "Japón",
+          category: "MSCI Japan",
+          currency: "EUR",
+          ocf: 0.0012,
+          targetWeight: 0,
+          shares: 0,
+        },
+      ],
+    };
+    const series = makeSeries({
+      "VWCE.DE": [
+        ["2025-12-30", 100],
+        ["2026-12-29", 115],
+      ],
+    });
+    const res = computePortfolioAnalytics(series, entry, "YTD");
+    expect(res.hiddenCount).toBe(1);
+    expect(res.funds).toHaveLength(1);
+    expect(res.funds[0]?.id).toBe("VWCE.DE");
+    expect(res.funds[0]?.hasFactsheet).toBe(false);
+    expect(res.weightedOcf).toBeNull();
+    expect(res.periodReturnPct).toBeCloseTo(15, 4);
+    expect(res.totalValueEur).toBeCloseTo(4600, 2);
+  });
+
+  it("skips holdings whose series is missing while loading", () => {
+    const config = cloneDefaultConfig();
+    const partialSeries: NavSeriesMap = {
+      IE00BFPM9V94: baseSeries["IE00BFPM9V94"]!,
+    };
+    const res = computePortfolioAnalytics(partialSeries, config, "YTD");
+    expect(res.funds).toHaveLength(1);
+    expect(res.missingAssetIds).toHaveLength(4);
+  });
 });
 
 describe("distributeSharesByWeights", () => {

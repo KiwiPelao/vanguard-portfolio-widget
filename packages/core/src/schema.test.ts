@@ -1,26 +1,47 @@
 import { describe, expect, it } from "vitest";
 import {
+  ALL_PORTFOLIOS_ID,
   cloneDefaultConfig,
+  cloneDefaultConfigV2,
+  createPortfolioEntry,
   mergeConfigConflict,
+  migrateConfigToV2,
   normalizeWeights,
+  resolveEffectivePortfolio,
   validatePortfolioConfig,
+  validatePortfolioConfigV2,
 } from "./index.ts";
 
-describe("schema validation and helpers", () => {
-  it("accepts the default portfolio config matching Fondos/portfolio.json", () => {
-    const cfg = cloneDefaultConfig();
-    const res = validatePortfolioConfig(cfg);
-    expect(res.valid).toBe(true);
-    expect(res.errors).toEqual([]);
-    expect(res.weightSum).toBeCloseTo(1, 6);
+describe("schema validation and v2 helpers", () => {
+  it("accepts the default legacy v1 config and migrates losslessly to v2", () => {
+    const v1 = cloneDefaultConfig();
+    v1.portfolioName = "Cartera Familia";
+    v1.contributions.totalContributedEur = 25000;
+    v1.funds[0]!.shares = 12.5;
+    v1.display.defaultMode = "eur";
+
+    const v1Check = validatePortfolioConfig(v1);
+    expect(v1Check.valid).toBe(true);
+
+    const v2Check = validatePortfolioConfigV2(v1);
+    expect(v2Check.valid).toBe(true);
+    expect(v2Check.migratedFromV1).toBe(true);
+    expect(v2Check.normalized?.schemaVersion).toBe(2);
+    expect(v2Check.normalized?.portfolios).toHaveLength(1);
+    expect(v2Check.normalized?.portfolios[0]?.name).toBe("Cartera Familia");
+    expect(v2Check.normalized?.portfolios[0]?.contributions.totalContributedEur).toBe(25000);
+    expect(v2Check.normalized?.portfolios[0]?.funds[0]?.shares).toBe(12.5);
+    expect(v2Check.normalized?.display.defaultMode).toBe("eur");
   });
 
-  it("rejects configs whose target weights do not sum to 100%", () => {
-    const cfg = cloneDefaultConfig();
-    cfg.funds[0]!.targetWeight = 0.5;
-    const res = validatePortfolioConfig(cfg);
-    expect(res.valid).toBe(false);
-    expect(res.errors.some((e) => e.includes("100%"))).toBe(true);
+  it("validates default v2 config and rejects portfolios whose weights do not sum to 100%", () => {
+    const v2 = cloneDefaultConfigV2();
+    expect(validatePortfolioConfigV2(v2).valid).toBe(true);
+
+    v2.portfolios[0]!.funds[0]!.targetWeight = 0.6;
+    const bad = validatePortfolioConfigV2(v2);
+    expect(bad.valid).toBe(false);
+    expect(bad.errors.some((e) => e.includes("100%"))).toBe(true);
   });
 
   it("normalizes arbitrary weights to sum to 1.0", () => {
@@ -33,23 +54,72 @@ describe("schema validation and helpers", () => {
   });
 
   it("resolves Drive conflicts with last-write-wins on updatedAt", () => {
-    const local = cloneDefaultConfig();
-    const remote = cloneDefaultConfig();
+    const local = cloneDefaultConfigV2();
+    const remote = cloneDefaultConfigV2();
     local.updatedAt = "2026-12-30T10:00:00Z";
     remote.updatedAt = "2026-12-31T10:00:00Z";
-    remote.portfolioName = "Cartera Remota";
+    remote.portfolios[0]!.name = "Cartera Remota";
 
     const merged = mergeConfigConflict(local, remote);
     expect(merged.winner).toBe("remote");
-    expect(merged.config.portfolioName).toBe("Cartera Remota");
+    expect(merged.config.portfolios[0]?.name).toBe("Cartera Remota");
   });
 
-  it("defaults to 'normal' windowMode for Alt+Tab compatibility and accepts all 3 modes", () => {
-    const cfg = cloneDefaultConfig();
-    expect(cfg.display.windowMode).toBe("normal");
+  it("consolidates multiple portfolios under ALL_PORTFOLIOS_ID", () => {
+    const v2 = cloneDefaultConfigV2();
+    v2.portfolios[0]!.contributions.totalContributedEur = 10000;
+    v2.portfolios[0]!.funds[0]!.shares = 10;
+
+    const second = createPortfolioEntry("ETFs", false, "pf-etf");
+    second.contributions.totalContributedEur = 10000;
+    second.funds = [
+      {
+        id: "IE00BFPM9V94",
+        symbol: "0P00011HBK.F",
+        isin: "IE00BFPM9V94",
+        name: "US 500",
+        shortName: "US 500",
+        category: "S&P 500",
+        currency: "EUR",
+        ocf: 0.0006,
+        targetWeight: 0.5,
+        shares: 5,
+      },
+      {
+        id: "VWCE.DE",
+        symbol: "VWCE.DE",
+        isin: null,
+        name: "Vanguard FTSE All-World UCITS ETF",
+        shortName: "VWCE",
+        category: "ETF",
+        currency: "EUR",
+        ocf: 0.0022,
+        targetWeight: 0.5,
+        shares: 20,
+      },
+    ];
+    v2.portfolios.push(second);
+
+    const eff = resolveEffectivePortfolio(v2, ALL_PORTFOLIOS_ID);
+    expect(eff.isConsolidated).toBe(true);
+    expect(eff.entry.contributions.totalContributedEur).toBe(20000);
+    const us500 = eff.entry.funds.find((f) => f.symbol === "0P00011HBK.F");
+    const vwce = eff.entry.funds.find((f) => f.symbol === "VWCE.DE");
+    expect(us500?.shares).toBeCloseTo(15, 5);
+    expect(vwce?.shares).toBeCloseTo(20, 5);
+    const sumW = eff.entry.funds.reduce((acc, f) => acc + f.targetWeight, 0);
+    expect(sumW).toBeCloseTo(1, 4);
+  });
+
+  it("defaults to 'normal' windowMode and repairs legacy desktop_pinned seed", () => {
+    const legacy = cloneDefaultConfig();
+    legacy.updatedAt = "2026-12-31T14:51:00Z";
+    legacy.display.windowMode = "desktop_pinned";
+    const migrated = migrateConfigToV2(legacy);
+    expect(migrated.display.windowMode).toBe("normal");
     for (const mode of ["normal", "always_on_top", "desktop_pinned"] as const) {
-      cfg.display.windowMode = mode;
-      expect(validatePortfolioConfig(cfg).valid).toBe(true);
+      migrated.display.windowMode = mode;
+      expect(validatePortfolioConfigV2(migrated).valid).toBe(true);
     }
   });
 });
