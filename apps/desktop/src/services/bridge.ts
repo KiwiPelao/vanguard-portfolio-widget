@@ -27,6 +27,21 @@ export interface NavFetchResult {
   warnings: string[];
 }
 
+export interface UpdateInfo {
+  available: boolean;
+  currentVersion: string;
+  latestVersion: string | null;
+  date: string | null;
+  notes: string | null;
+}
+
+export interface UpdateProgress {
+  downloadedBytes: number;
+  totalBytes: number | null;
+  percent: number | null;
+  phase: "downloading" | "installing" | "relaunching";
+}
+
 export interface PlatformBridge {
   readonly isTauri: boolean;
   fetchNavHistory(forceRefresh?: boolean): Promise<NavFetchResult>;
@@ -44,6 +59,9 @@ export interface PlatformBridge {
   closeWindow(): Promise<void>;
   getAutostart(): Promise<boolean>;
   setAutostart(enabled: boolean): Promise<void>;
+  getAppVersion(): Promise<string>;
+  checkForUpdate(): Promise<UpdateInfo>;
+  downloadAndInstallUpdate(onProgress?: (progress: UpdateProgress) => void): Promise<void>;
 }
 
 const LOCAL_CONFIG_KEY = "vanguard_widget_config_v1";
@@ -102,6 +120,17 @@ async function fetchYahooViaProxy(symbol: string, isin: string): Promise<{ isin:
 }
 
 function createTauriBridge(): PlatformBridge {
+  let pendingUpdate: import("@tauri-apps/plugin-updater").Update | null = null;
+
+  const getVersionSafe = async (): Promise<string> => {
+    try {
+      const { getVersion } = await import("@tauri-apps/api/app");
+      return await getVersion();
+    } catch {
+      return __APP_VERSION__;
+    }
+  };
+
   return {
     isTauri: true,
     async fetchNavHistory(forceRefresh = false) {
@@ -158,6 +187,88 @@ function createTauriBridge(): PlatformBridge {
       } else {
         await disable();
       }
+    },
+    async getAppVersion() {
+      return getVersionSafe();
+    },
+    async checkForUpdate() {
+      const { check } = await import("@tauri-apps/plugin-updater");
+      const currentVersion = await getVersionSafe();
+      const update = await check({ timeout: 15000 });
+      if (pendingUpdate) {
+        await pendingUpdate.close().catch(() => {});
+        pendingUpdate = null;
+      }
+      if (!update) {
+        return {
+          available: false,
+          currentVersion,
+          latestVersion: currentVersion,
+          date: null,
+          notes: null,
+        };
+      }
+      pendingUpdate = update;
+      return {
+        available: true,
+        currentVersion: update.currentVersion || currentVersion,
+        latestVersion: update.version,
+        date: update.date ?? null,
+        notes: update.body ?? null,
+      };
+    },
+    async downloadAndInstallUpdate(onProgress) {
+      let target = pendingUpdate;
+      if (!target) {
+        const { check } = await import("@tauri-apps/plugin-updater");
+        target = await check({ timeout: 15000 });
+      }
+      if (!target) {
+        throw new Error("No hay ninguna actualización disponible para instalar.");
+      }
+
+      let downloadedBytes = 0;
+      let totalBytes: number | null = null;
+      await target.downloadAndInstall((event) => {
+        if (event.event === "Started") {
+          totalBytes = event.data.contentLength ?? null;
+          onProgress?.({
+            downloadedBytes: 0,
+            totalBytes,
+            percent: totalBytes ? 0 : null,
+            phase: "downloading",
+          });
+        } else if (event.event === "Progress") {
+          downloadedBytes += event.data.chunkLength;
+          const percent =
+            totalBytes && totalBytes > 0
+              ? Math.min(100, Math.round((downloadedBytes / totalBytes) * 100))
+              : null;
+          onProgress?.({
+            downloadedBytes,
+            totalBytes,
+            percent,
+            phase: "downloading",
+          });
+        } else if (event.event === "Finished") {
+          onProgress?.({
+            downloadedBytes,
+            totalBytes,
+            percent: 100,
+            phase: "installing",
+          });
+        }
+      });
+
+      pendingUpdate = null;
+      onProgress?.({
+        downloadedBytes,
+        totalBytes,
+        percent: 100,
+        phase: "relaunching",
+      });
+      const { relaunch } = await import("@tauri-apps/plugin-process");
+      await relaunch();
     },
   };
 }
@@ -292,6 +403,21 @@ function createBrowserBridge(): PlatformBridge {
     },
     async setAutostart(enabled) {
       autostartPreview = enabled;
+    },
+    async getAppVersion() {
+      return __APP_VERSION__;
+    },
+    async checkForUpdate() {
+      return {
+        available: false,
+        currentVersion: __APP_VERSION__,
+        latestVersion: __APP_VERSION__,
+        date: null,
+        notes: "En la app instalada de Windows 11 comprobará GitHub Releases y actualizará en 1 clic.",
+      };
+    },
+    async downloadAndInstallUpdate() {
+      throw new Error("La instalación automática solo está disponible en el widget instalado en Windows 11.");
     },
   };
 }

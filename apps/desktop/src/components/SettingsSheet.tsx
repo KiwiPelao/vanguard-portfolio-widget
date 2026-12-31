@@ -12,9 +12,17 @@ import {
   type TimeRange,
   type WindowMode,
 } from "@portfolio/core";
-import type { DriveSyncStatus } from "../services/bridge.ts";
+import type { DriveSyncStatus, UpdateInfo, UpdateProgress } from "../services/bridge.ts";
 
-type TabId = "positions" | "appearance" | "drive";
+export type SettingsTabId = "positions" | "appearance" | "drive" | "updates";
+export type UpdateStatus =
+  | "idle"
+  | "checking"
+  | "available"
+  | "up-to-date"
+  | "downloading"
+  | "installing"
+  | "error";
 
 interface SettingsSheetProps {
   config: PortfolioConfigV1;
@@ -22,6 +30,14 @@ interface SettingsSheetProps {
   driveStatus: DriveSyncStatus;
   autostart: boolean;
   isTauri: boolean;
+  appVersion: string;
+  initialTab?: SettingsTabId;
+  updateStatus: UpdateStatus;
+  updateInfo: UpdateInfo | null;
+  updateProgress: UpdateProgress | null;
+  updateError: string | null;
+  onCheckUpdate: () => Promise<void>;
+  onInstallUpdate: () => Promise<void>;
   onSaveConfig: (next: PortfolioConfigV1) => Promise<void>;
   onConnectDrive: (clientId: string, folderId: string) => Promise<void>;
   onSyncDrive: (direction: "auto" | "upload" | "download") => Promise<void>;
@@ -36,6 +52,14 @@ export function SettingsSheet({
   driveStatus,
   autostart,
   isTauri,
+  appVersion,
+  initialTab = "positions",
+  updateStatus,
+  updateInfo,
+  updateProgress,
+  updateError,
+  onCheckUpdate,
+  onInstallUpdate,
   onSaveConfig,
   onConnectDrive,
   onSyncDrive,
@@ -43,7 +67,7 @@ export function SettingsSheet({
   onToggleAutostart,
   onClose,
 }: SettingsSheetProps) {
-  const [tab, setTab] = useState<TabId>("positions");
+  const [tab, setTab] = useState<SettingsTabId>(initialTab);
   const [draft, setDraft] = useState<PortfolioConfigV1>(() => ({
     ...config,
     display: { ...config.display },
@@ -211,7 +235,7 @@ export function SettingsSheet({
         <div className="sheet-header">
           <div className="sheet-title-wrap">
             <div className="sheet-title">Ajustes</div>
-            <div className="sheet-subtitle">Esquema compartido portfolio.json (v1)</div>
+            <div className="sheet-subtitle">v{appVersion} · portfolio.json v1</div>
           </div>
           <button type="button" className="sheet-close-btn" onClick={onClose} aria-label="Cerrar ajustes">
             ×
@@ -245,6 +269,16 @@ export function SettingsSheet({
             onClick={() => setTab("drive")}
           >
             Drive
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === "updates"}
+            className={`sheet-tab${tab === "updates" ? " active" : ""}`}
+            onClick={() => setTab("updates")}
+          >
+            <span>Versión</span>
+            {updateStatus === "available" && <span className="tab-dot" aria-hidden="true" />}
           </button>
         </div>
 
@@ -586,6 +620,138 @@ export function SettingsSheet({
 
               <div className="info-box" style={{ fontSize: "10px" }}>
                 Guía gratuita paso a paso (3 min) disponible en <strong>docs/google-drive-setup.md</strong>. Scope mínimo: <code>drive.file</code>.
+              </div>
+            </>
+          )}
+
+          {tab === "updates" && (
+            <>
+              <div className="info-box">
+                <div className="update-card-header">
+                  <strong>Vanguard Portfolio Widget</strong>
+                  <span className={`update-version-pill num${updateStatus === "available" ? " new" : ""}`}>
+                    v{appVersion}
+                  </span>
+                </div>
+
+                {updateStatus === "idle" && (
+                  <span>Comprueba si hay una versión más reciente publicada en GitHub Releases.</span>
+                )}
+                {updateStatus === "checking" && (
+                  <span>Comprobando última versión en GitHub Releases…</span>
+                )}
+                {updateStatus === "up-to-date" && (
+                  <>
+                    <span style={{ color: "var(--apple-green)" }}>
+                      Tienes instalada la última versión (v{appVersion}).
+                    </span>
+                    {updateInfo?.notes && <div className="update-notes">{updateInfo.notes}</div>}
+                  </>
+                )}
+                {updateStatus === "available" && updateInfo?.latestVersion && (
+                  <>
+                    <div>
+                      Nueva versión disponible:{" "}
+                      <strong style={{ color: "var(--apple-green)" }}>v{updateInfo.latestVersion}</strong>
+                      {updateInfo.date ? ` · ${formatFullDateES(updateInfo.date)}` : ""}
+                    </div>
+                    {updateInfo.notes && <div className="update-notes">{updateInfo.notes}</div>}
+                  </>
+                )}
+                {updateStatus === "downloading" && (
+                  <div className="update-progress-wrap">
+                    <div style={{ color: "var(--text-primary)" }}>
+                      Descargando v{updateInfo?.latestVersion ?? "nueva"}…
+                    </div>
+                    <div className="update-progress-track">
+                      <div
+                        className={`update-progress-fill${updateProgress?.percent === null ? " indeterminate" : ""}`}
+                        style={
+                          updateProgress?.percent !== null && updateProgress?.percent !== undefined
+                            ? { width: `${updateProgress.percent}%` }
+                            : undefined
+                        }
+                      />
+                    </div>
+                    <div className="update-progress-meta num">
+                      <span>
+                        {updateProgress
+                          ? `${(updateProgress.downloadedBytes / (1024 * 1024)).toFixed(1).replace(".", ",")} MB${
+                              updateProgress.totalBytes
+                                ? ` / ${(updateProgress.totalBytes / (1024 * 1024)).toFixed(1).replace(".", ",")} MB`
+                                : ""
+                            }`
+                          : "Preparando…"}
+                      </span>
+                      <span>
+                        {updateProgress?.percent !== null && updateProgress?.percent !== undefined
+                          ? `${updateProgress.percent}%`
+                          : ""}
+                      </span>
+                    </div>
+                  </div>
+                )}
+                {updateStatus === "installing" && (
+                  <div className="update-progress-wrap">
+                    <div style={{ color: "var(--apple-green)" }}>
+                      {updateProgress?.phase === "relaunching"
+                        ? "Reiniciando widget…"
+                        : "Instalando actualización de forma segura…"}
+                    </div>
+                    <div className="update-progress-track">
+                      <div className="update-progress-fill indeterminate" />
+                    </div>
+                  </div>
+                )}
+                {updateStatus === "error" && (
+                  <span style={{ color: "var(--apple-red)" }}>
+                    {updateError ?? "No se pudo completar la comprobación."}
+                  </span>
+                )}
+              </div>
+
+              <div style={{ display: "flex", gap: "6px", flexWrap: "wrap" }}>
+                {updateStatus === "available" && updateInfo?.latestVersion ? (
+                  <>
+                    <button
+                      type="button"
+                      className="btn-primary"
+                      onClick={() => void onInstallUpdate()}
+                    >
+                      Actualizar a v{updateInfo.latestVersion} y reiniciar
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-secondary"
+                      onClick={() => void onCheckUpdate()}
+                    >
+                      Comprobar de nuevo
+                    </button>
+                  </>
+                ) : (
+                  <button
+                    type="button"
+                    className="btn-primary"
+                    disabled={
+                      updateStatus === "checking" ||
+                      updateStatus === "downloading" ||
+                      updateStatus === "installing"
+                    }
+                    onClick={() => void onCheckUpdate()}
+                  >
+                    {updateStatus === "checking"
+                      ? "Buscando…"
+                      : updateStatus === "downloading"
+                        ? "Descargando…"
+                        : updateStatus === "installing"
+                          ? "Instalando…"
+                          : "Buscar actualizaciones"}
+                  </button>
+                )}
+              </div>
+
+              <div className="info-box" style={{ fontSize: "10px" }}>
+                Las actualizaciones se descargan desde <strong>GitHub Releases</strong> (<code>KiwiPelao/vanguard-portfolio-widget</code>) con verificación de firma criptográfica <strong>Ed25519</strong>. Tus posiciones locales (<code>%APPDATA%</code>) y tu conexión con Google Drive se mantienen intactas.
               </div>
             </>
           )}

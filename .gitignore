@@ -12,3 +12,5 @@ portfolio.backup.json
 drive_tokens.json
 .DS_Store
 Thumbs.db
+*.key
+

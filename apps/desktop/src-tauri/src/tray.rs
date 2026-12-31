@@ -17,6 +17,7 @@ pub fn setup_tray(app: &AppHandle, storage: LocalStorage) -> tauri::Result<()> {
     let refresh_item = MenuItem::with_id(app, "refresh", "Actualizar cotizaciones", true, None::<&str>)?;
     let privacy_item = MenuItem::with_id(app, "toggle_privacy", "Alternar modo Privacidad (% / €)", true, None::<&str>)?;
     let settings_item = MenuItem::with_id(app, "open_settings", "Ajustes…", true, None::<&str>)?;
+    let check_updates_item = MenuItem::with_id(app, "check_updates", "Buscar actualizaciones…", true, None::<&str>)?;
     let sep1 = PredefinedMenuItem::separator(app)?;
 
     let mode_normal = CheckMenuItem::with_id(app, "mode_normal", "Ventana normal (Alt+Tab)", true, is_normal, None::<&str>)?;
@@ -35,6 +36,7 @@ pub fn setup_tray(app: &AppHandle, storage: LocalStorage) -> tauri::Result<()> {
             &refresh_item,
             &privacy_item,
             &settings_item,
+            &check_updates_item,
             &sep1,
             &mode_normal,
             &mode_top,
@@ -84,6 +86,9 @@ pub fn setup_tray(app: &AppHandle, storage: LocalStorage) -> tauri::Result<()> {
                 }
                 "open_settings" => {
                     let _ = app.emit("tray://open-settings", ());
+                }
+                "check_updates" => {
+                    let _ = app.emit("tray://check-updates", ());
                 }
                 "mode_normal" => apply_mode(app, &storage, "normal"),
                 "mode_top" => apply_mode(app, &storage, "always_on_top"),

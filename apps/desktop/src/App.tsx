@@ -15,9 +15,14 @@ import { FactsheetDrawer } from "./components/FactsheetDrawer.tsx";
 import { FundList } from "./components/FundList.tsx";
 import { FundMetricsBar } from "./components/FundMetricsBar.tsx";
 import { HeroHeader, type ScrubSelection } from "./components/HeroHeader.tsx";
-import { SettingsSheet } from "./components/SettingsSheet.tsx";
+import { SettingsSheet, type SettingsTabId, type UpdateStatus } from "./components/SettingsSheet.tsx";
 import { WidgetShell } from "./components/WidgetShell.tsx";
-import { getBridge, type DriveSyncStatus } from "./services/bridge.ts";
+import {
+  getBridge,
+  type DriveSyncStatus,
+  type UpdateInfo,
+  type UpdateProgress,
+} from "./services/bridge.ts";
 
 const INITIAL_DRIVE: DriveSyncStatus = {
   connected: false,
@@ -40,12 +45,18 @@ export default function App() {
   const [selectedIsin, setSelectedIsin] = useState<string | null>(null);
   const [factsheetIsin, setFactsheetIsin] = useState<string | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsInitialTab, setSettingsInitialTab] = useState<SettingsTabId>("positions");
   const [scrub, setScrub] = useState<ScrubSelection | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const [driveStatus, setDriveStatus] = useState<DriveSyncStatus>(INITIAL_DRIVE);
   const [autostart, setAutostart] = useState(false);
+  const [appVersion, setAppVersion] = useState<string>(__APP_VERSION__);
+  const [updateStatus, setUpdateStatus] = useState<UpdateStatus>("idle");
+  const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
+  const [updateProgress, setUpdateProgress] = useState<UpdateProgress | null>(null);
+  const [updateError, setUpdateError] = useState<string | null>(null);
   const toastTimerRef = useRef<number | null>(null);
 
   const showToast = useCallback((message: string) => {
@@ -58,6 +69,57 @@ export default function App() {
       toastTimerRef.current = null;
     }, 2400);
   }, []);
+
+  const handleCheckUpdate = useCallback(
+    async (silent = false) => {
+      if (!silent) {
+        setUpdateStatus("checking");
+        setUpdateError(null);
+      }
+      try {
+        const info = await bridge.checkForUpdate();
+        setAppVersion(info.currentVersion);
+        setUpdateInfo(info);
+        if (info.available) {
+          setUpdateStatus("available");
+        } else if (!silent) {
+          setUpdateStatus("up-to-date");
+        }
+      } catch (e) {
+        if (!silent) {
+          setUpdateStatus("error");
+          setUpdateError(
+            e instanceof Error ? e.message : "No se pudo comprobar si hay actualizaciones.",
+          );
+        }
+      }
+    },
+    [bridge],
+  );
+
+  const handleInstallUpdate = useCallback(async () => {
+    setUpdateStatus("downloading");
+    setUpdateError(null);
+    setUpdateProgress({
+      downloadedBytes: 0,
+      totalBytes: null,
+      percent: 0,
+      phase: "downloading",
+    });
+    try {
+      await bridge.downloadAndInstallUpdate((progress) => {
+        setUpdateProgress(progress);
+        if (progress.phase === "installing" || progress.phase === "relaunching") {
+          setUpdateStatus("installing");
+        }
+      });
+    } catch (e) {
+      setUpdateStatus("error");
+      setUpdateError(
+        e instanceof Error ? e.message : "Error al descargar o instalar la actualización.",
+      );
+    }
+  }, [bridge]);
 
   const loadMarketData = useCallback(
     async (forceRefresh = false) => {
@@ -80,10 +142,11 @@ export default function App() {
     let mounted = true;
     (async () => {
       try {
-        const [loadedConfig, status, auto] = await Promise.all([
+        const [loadedConfig, status, auto, version] = await Promise.all([
           bridge.loadConfig(),
           bridge.getDriveStatus(),
           bridge.getAutostart().catch(() => false),
+          bridge.getAppVersion().catch(() => __APP_VERSION__),
         ]);
         if (!mounted) return;
         setConfig(loadedConfig);
@@ -91,6 +154,7 @@ export default function App() {
         setDisplayMode(loadedConfig.display.defaultMode);
         setDriveStatus(status);
         setAutostart(auto);
+        setAppVersion(version);
       } catch {
         // Keep defaults
       }
@@ -98,13 +162,25 @@ export default function App() {
         await loadMarketData(false);
       }
     })();
+
+    const silentUpdateTimer = bridge.isTauri
+      ? window.setTimeout(() => {
+          if (mounted) {
+            void handleCheckUpdate(true);
+          }
+        }, 4000)
+      : null;
+
     return () => {
       mounted = false;
+      if (silentUpdateTimer !== null) {
+        window.clearTimeout(silentUpdateTimer);
+      }
       if (toastTimerRef.current !== null) {
         window.clearTimeout(toastTimerRef.current);
       }
     };
-  }, [bridge, loadMarketData]);
+  }, [bridge, handleCheckUpdate, loadMarketData]);
 
   // Listen to native Tauri tray events when running on Windows desktop
   useEffect(() => {
@@ -120,7 +196,13 @@ export default function App() {
           setDisplayMode((prev) => (prev === "eur" ? "percent" : "eur"));
         }),
         listen("tray://open-settings", () => {
+          setSettingsInitialTab("positions");
           setSettingsOpen(true);
+        }),
+        listen("tray://check-updates", () => {
+          setSettingsInitialTab("updates");
+          setSettingsOpen(true);
+          void handleCheckUpdate(false);
         }),
         listen<PortfolioConfigV1>("config://updated", (event) => {
           setConfig(event.payload);
@@ -130,7 +212,7 @@ export default function App() {
     return () => {
       for (const fn of unlisten) fn();
     };
-  }, [bridge.isTauri, loadMarketData]);
+  }, [bridge.isTauri, handleCheckUpdate, loadMarketData]);
 
   const analytics = useMemo(() => {
     if (!seriesMap) return null;
@@ -260,7 +342,10 @@ export default function App() {
       onToggleMode={handleToggleMode}
       refreshing={refreshing}
       onRefresh={() => void loadMarketData(true)}
-      onOpenSettings={() => setSettingsOpen(true)}
+      onOpenSettings={() => {
+        setSettingsInitialTab("positions");
+        setSettingsOpen(true);
+      }}
       onClose={handleCloseWindow}
       windowMode={config.display.windowMode}
       onToggleWindowMode={() => void handleToggleWindowMode()}
@@ -269,6 +354,8 @@ export default function App() {
       isTauri={bridge.isTauri}
       driveState={driveStatus.state}
       isStale={anyStale}
+      hasUpdateAvailable={updateStatus === "available"}
+      availableVersion={updateInfo?.latestVersion ?? null}
     >
       {error && !analytics ? (
         <div className="center-state">
@@ -360,6 +447,14 @@ export default function App() {
           driveStatus={driveStatus}
           autostart={autostart}
           isTauri={bridge.isTauri}
+          appVersion={appVersion}
+          initialTab={settingsInitialTab}
+          updateStatus={updateStatus}
+          updateInfo={updateInfo}
+          updateProgress={updateProgress}
+          updateError={updateError}
+          onCheckUpdate={() => handleCheckUpdate(false)}
+          onInstallUpdate={handleInstallUpdate}
           onSaveConfig={handleSaveConfig}
           onConnectDrive={handleConnectDrive}
           onSyncDrive={handleSyncDrive}

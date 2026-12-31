@@ -20,6 +20,8 @@ interface WidgetShellProps {
   isTauri: boolean;
   driveState: "idle" | "syncing" | "synced" | "error";
   isStale: boolean;
+  hasUpdateAvailable?: boolean;
+  availableVersion?: string | null;
   children: ReactNode;
 }
 
@@ -41,6 +43,8 @@ export function WidgetShell({
   isTauri,
   driveState,
   isStale,
+  hasUpdateAvailable,
+  availableVersion,
   children,
 }: WidgetShellProps) {
   const isTranslucent = backgroundOpacity < 0.99;
@@ -136,10 +140,19 @@ export function WidgetShell({
             type="button"
             className="icon-btn"
             onClick={onOpenSettings}
-            title="Ajustes"
-            aria-label="Abrir ajustes"
+            title={
+              hasUpdateAvailable
+                ? `Actualización v${availableVersion ?? ""} disponible — Abrir ajustes`
+                : "Ajustes"
+            }
+            aria-label={
+              hasUpdateAvailable
+                ? `Abrir ajustes (actualización ${availableVersion ?? ""} disponible)`
+                : "Abrir ajustes"
+            }
           >
             <IconSettings />
+            {hasUpdateAvailable && <span className="update-dot" aria-hidden="true" />}
           </button>
           <button
             type="button"

@@ -1,12 +1,19 @@
+import fs from "node:fs";
 import path from "node:path";
 import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
 import { viteSingleFile } from "vite-plugin-singlefile";
 
 const isSingleFile = process.env.BUILD_SINGLEFILE === "1";
+const desktopPkg = JSON.parse(
+  fs.readFileSync(path.resolve(__dirname, "package.json"), "utf8"),
+) as { version: string };
 
 export default defineConfig({
   plugins: isSingleFile ? [react(), viteSingleFile()] : [react()],
+  define: {
+    __APP_VERSION__: JSON.stringify(desktopPkg.version),
+  },
   clearScreen: false,
   resolve: {
     alias: {

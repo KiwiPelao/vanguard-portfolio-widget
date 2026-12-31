@@ -58,8 +58,11 @@ cargo test --manifest-path apps/desktop/src-tauri/crates/widget_core/Cargo.toml
 
 ### Opción A — Automática en la nube (recomendada, sin instalar nada en tu PC)
 1. Sube este repositorio a GitHub.
-2. Ejecuta el workflow **Build Windows Widget** (`.github/workflows/build-windows.yml`) desde la pestaña *Actions* (o crea un tag `v1.0.0`).
-3. Descarga el instalador `.exe` (NSIS) o `.msi` generado en los *Artifacts*.
+2. Ejecuta el workflow **Build Windows Widget** (`.github/workflows/build-windows.yml`) desde la pestaña *Actions* (o crea un tag `v1.2.0`).
+3. Descarga el instalador `.exe` (NSIS) o `.msi` desde la pestaña **Releases**.
+
+### Actualizaciones automáticas en 1 clic (`v1.2.0+`)
+A partir de `v1.2.0`, el widget integra **`tauri-plugin-updater` + `tauri-plugin-process`** verificando firmas criptográficas **Ed25519** contra `latest.json` en GitHub Releases (`releaseDraft: false`, instalador NSIS `currentUser` en modo `passive`). Ve a **Ajustes → Versión** (o al menú de bandeja del sistema → *Buscar actualizaciones…*) para descargar, instalar y reiniciar sin perder tus posiciones en `%APPDATA%` ni tu configuración de Google Drive.
 
 ### Opción B — Compilación local en Windows 11
 Requiere Node.js 20+, Rust (`rustup`) y Visual Studio C++ Build Tools:

@@ -167,6 +167,7 @@ body,
 }
 
 .icon-btn {
+  position: relative;
   width: 26px;
   height: 26px;
   border: none;
@@ -178,6 +179,18 @@ body,
   justify-content: center;
   cursor: pointer;
   transition: background-color 140ms ease, color 140ms ease;
+}
+
+.update-dot {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--apple-green);
+  box-shadow: 0 0 0 1.5px var(--widget-bg), 0 0 6px rgba(48, 209, 88, 0.7);
+  pointer-events: none;
 }
 
 .icon-btn:hover {
@@ -648,7 +661,7 @@ body,
 
 .sheet-tabs {
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
+  grid-template-columns: repeat(4, 1fr);
   gap: 2px;
   margin: 10px 14px 0 14px;
   padding: 2px;
@@ -657,20 +670,111 @@ body,
 }
 
 .sheet-tab {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
   border: none;
   background: transparent;
   color: var(--text-secondary);
-  font-size: 11px;
+  font-size: 10.5px;
   font-weight: 600;
-  padding: 5.5px 0;
+  padding: 5.5px 2px;
   border-radius: 7px;
   cursor: pointer;
+  white-space: nowrap;
   transition: background-color 130ms ease, color 130ms ease;
 }
 
 .sheet-tab.active {
   background: rgba(255, 255, 255, 0.15);
   color: var(--text-primary);
+}
+
+.tab-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--apple-green);
+  flex-shrink: 0;
+}
+
+.update-card-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+
+.update-version-pill {
+  font-size: 10.5px;
+  font-weight: 650;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.1);
+  color: var(--text-primary);
+  white-space: nowrap;
+}
+
+.update-version-pill.new {
+  background: var(--apple-green-bg);
+  color: var(--apple-green);
+}
+
+.update-progress-wrap {
+  margin-top: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.update-progress-track {
+  width: 100%;
+  height: 6px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.1);
+  overflow: hidden;
+}
+
+.update-progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--apple-green);
+  transition: width 160ms ease;
+}
+
+.update-progress-fill.indeterminate {
+  width: 38%;
+  animation: updateSlide 1.1s ease-in-out infinite;
+}
+
+@keyframes updateSlide {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(300%);
+  }
+}
+
+.update-progress-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 10px;
+  color: var(--text-secondary);
+}
+
+.update-notes {
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 0.5px solid rgba(255, 255, 255, 0.08);
+  font-size: 10.5px;
+  line-height: 1.4;
+  color: var(--text-secondary);
+  white-space: pre-wrap;
 }
 
 .sheet-body {
