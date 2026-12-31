@@ -302,8 +302,8 @@ object YahooFinanceClient {
                         warnings.add("${spec.id}: fallback FT (${pt.date})")
                         outSeries[spec.id] = if (prev != null) {
                             val merged = prev.points.associateBy { it.date }.toSortedMap()
-                            if (!merged.containsKey(pt.date)) merged[pt.date] = pt.nav
-                            prev.copy(source = "yahoo+ft", isStale = false, points = merged.map { (d, v) -> NavPoint(d, v) })
+                            if (!merged.containsKey(pt.date)) merged[pt.date] = pt
+                            prev.copy(source = "yahoo+ft", isStale = false, points = merged.values.toList())
                         } else {
                             FundNavSeries(spec.id, "ft", ftSym, "EUR", false, listOf(pt))
                         }
