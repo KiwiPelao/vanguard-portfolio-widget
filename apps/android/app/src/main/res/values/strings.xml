@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Mi Cartera</string>
+    <string name="widget_label">Mi Cartera Vanguard</string>
+    <string name="widget_description">Rendimiento diario e histórico de tus fondos en negro OLED.</string>
+</resources>

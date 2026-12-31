@@ -1,11 +1,11 @@
 # Vanguard Portfolio Widget
 
-Widget minimalista estilo **Apple Stocks** sobre fondo negro puro OLED (`#000000`) para seguir tu cartera de 5 fondos indexados **Vanguard Institutional Plus EUR Acc** con su **valor liquidativo (NAV) oficial diario en EUR**.
+Widget minimalista estilo **Apple Stocks** sobre fondo negro puro OLED (`#000000`) para seguir tu cartera (o múltiples carteras) de fondos indexados **Vanguard**, ETFs o acciones en **EUR**.
 
-- **Fase 1 (este proyecto):** Widget nativo de escritorio sin bordes para **Windows 11** (**Tauri v2 + WebView2 + React 19 + TypeScript + Rust**).
-- **Fase 2 (planificada):** Widget nativo **Android** (**Kotlin + Jetpack Glance**) compartiendo el mismo archivo de configuración `Fondos/portfolio.json` en Google Drive.
+- **Escritorio Windows 11 (`v1.3.0`):** Tauri v2 + WebView2 + React 19 + TypeScript + Rust, con auto-actualizador oficial **Ed25519** (`latest.json`).
+- **Móvil Android (`v1.0.0`):** Kotlin + **Jetpack Glance `1.1.1`** (widgets adaptativos `4×2` y `4×4`) + Jetpack Compose Material 3 OLED + WorkManager, con instalador APK firmado en GitHub Releases.
 
-## Cartera Configurada
+## Cartera Modelo Inicial (5 Fondos Vanguard Institutional Plus EUR Acc)
 
 | Fondo | Peso obj. | ISIN | OCF | Ticker Yahoo (primario) | Fallback FT |
 | :--- | :---: | :--- | :---: | :--- | :--- |
@@ -15,64 +15,51 @@ Widget minimalista estilo **Apple Stocks** sobre fondo negro puro OLED (`#000000
 | **Small-Cap** | 10,0% | `IE00BFRTDD83` | 0,24% | `0P00011OE2.F` | `IE00BFRTDD83:EUR` |
 | **Japón** | 8,0% | `IE00BFPM9P35` | 0,12% | `0P00011HBN.F` | `IE00BFPM9P35:EUR` |
 
-*OCF medio ponderado: **0,10%**.*
+## Novedades Clave (Edición Familia)
+
+- **Multi-cartera (`portfolio.json` v2):** Crea y gestiona varias carteras, alterna con 1 clic desde la cabecera o consulta la vista consolidada **«Todas las carteras»** (con migración automática y sin pérdida desde `v1`).
+- **Buscador Yahoo Finance + FX→EUR:** Añade cualquier fondo, ETF o acción por ISIN, nombre o ticker. Los activos en `USD`, `GBP`/`GBp`, etc. se convierten automáticamente a EUR histórico (`{CCY}EUR=X` con alineación LOCF).
+- **Google Drive privado por usuario (`appDataFolder`):** Cada familiar inicia sesión con su propia cuenta de Google en un espacio oculto y aislado. Nadie ve los datos de los demás.
+- **Exportar / Importar JSON:** Copia local o transferencia directa entre Windows y Android sin necesidad de nube.
+- **Ocultado automático:** Los fondos con `0%` y `0` participaciones se ocultan en la vista principal y siguen editables en Ajustes.
+- **Widgets Android independientes:** Al añadir un widget en Android (`4×2` Compacto o `4×4` Completo) puedes fijarlo a cualquier cartera concreta o a *Todas las carteras*.
 
 ## Estructura del Monorepo
 
 ```text
 vanguard-portfolio-widget/
-├── packages/core/                # Motor financiero (LOCF, TWR, híbrido €/%) + fichas PDF + esquema v1 + tests
-├── apps/desktop/
-│   ├── src/                      # UI React 19 + TypeScript (Apple Stocks OLED)
-│   ├── src-tauri/                # Backend Rust (Tauri v2): Yahoo/FT, caché, Win32 pinning, tray, Drive OAuth
-│   └── scripts/build-windows.ps1 # Compilación local de 1 comando en Windows 11
+├── packages/core/                # Motor financiero TS (LOCF, TWR, FX, esquema v2, tests Vitest)
+├── apps/desktop/                 # Windows 11 (Tauri v2 + React 19 OLED + updater Ed25519)
+├── apps/android/                 # Android (Kotlin + Jetpack Glance + Compose OLED + WorkManager)
 ├── .github/workflows/
-│   └── build-windows.yml         # CI en windows-latest -> instaladores .exe (NSIS) y .msi
+│   ├── build-windows.yml         # Publica v* (.exe/.msi + latest.json)
+│   └── build-android.yml         # Publica android-v* (.apk firmado + android-latest.json)
 └── docs/
+    ├── portfolio-schema.v2.json
     ├── portfolio-schema.v1.json
     ├── google-drive-setup.md
     └── android-phase2-blueprint.md
 ```
 
-## Funcionalidades Principales
-
-- **Estética Apple Stocks OLED:** Negro puro `#000000` con borde sutil `1px`, tipografía `tabular-nums`, verde `#30D158` / rojo `#FF453A` y deslizador opcional de opacidad/cristal (`65%–100%`).
-- **Modo Híbrido (`%` ↔ `€`):** Vista `%` por defecto sobre cartera modelo (`44/27/11/10/8`). Introduce tus participaciones y capital aportado en Ajustes para alternar con 1 clic (icono ojo) a tu saldo real en `€`, ganancia/pérdida total y desviación de peso real vs. objetivo.
-- **Gráfico interactivo artesanal:** Curva SVG suavizada con *hover scrub* magnético, línea base 0% y rangos `1S · 1M · 3M · YTD · 1A · 3A` (anclando `YTD` en el último cierre del año previo).
-- **Inspección de fondos y Fichas PDF:** Haz clic en cualquiera de los 5 fondos para ver su evolución, línea compacta (`NAV · fecha · ISIN · peso · OCF`) y abrir la ficha técnica extraída de tus PDFs de Vanguard.
-- **Integración nativa Windows 11 (24H2):** Anclaje al escritorio (`HWND_BOTTOM` + `WS_EX_TOOLWINDOW`), alternancia a *Siempre encima*, bloqueo de posición, inicio con Windows y menú en bandeja del sistema.
-- **Offline-first + Google Drive:** Caché local de NAVs (TTL 4 h) + sincronización opcional OAuth 2.0 PKCE con `Fondos/portfolio.json`.
-
-## Desarrollo y Pruebas
+## Pruebas y Compilación Local
 
 ```bash
-npm install
-npm test                # Tests unitarios de @portfolio/core (Vitest)
-npm run typecheck       # Comprobación TypeScript estricta
-npm run dev             # Previsualización en navegador con proxy en vivo a Yahoo Finance
-npm run build:preview   # Genera HTML standalone autocontenido
+# Core TypeScript + Desktop
+npm test
+npm run typecheck
+npm run build
 cargo test --manifest-path apps/desktop/src-tauri/crates/widget_core/Cargo.toml
+
+# Android (JDK 21 + Android SDK 35)
+cd apps/android && ./gradlew testDebugUnitTest assembleRelease
 ```
 
-## Compilar Instalador para Windows 11
+## Descargas y Actualizaciones
 
-### Opción A — Automática en la nube (recomendada, sin instalar nada en tu PC)
-1. Sube este repositorio a GitHub.
-2. Ejecuta el workflow **Build Windows Widget** (`.github/workflows/build-windows.yml`) desde la pestaña *Actions* (o crea un tag `v1.2.0`).
-3. Descarga el instalador `.exe` (NSIS) o `.msi` desde la pestaña **Releases**.
+- **Windows 11:** Descarga el instalador desde la última **Release `v*`** y actualiza futuras versiones en 1 clic desde **Ajustes → Versión**.
+- **Android (`8.0+`):** Descarga el APK firmado desde la Release **`android-v*`** y actualiza futuras versiones desde **Ajustes → Versión** dentro de la app.
 
-### Actualizaciones automáticas en 1 clic (`v1.2.0+`)
-A partir de `v1.2.0`, el widget integra **`tauri-plugin-updater` + `tauri-plugin-process`** verificando firmas criptográficas **Ed25519** contra `latest.json` en GitHub Releases (`releaseDraft: false`, instalador NSIS `currentUser` en modo `passive`). Ve a **Ajustes → Versión** (o al menú de bandeja del sistema → *Buscar actualizaciones…*) para descargar, instalar y reiniciar sin perder tus posiciones en `%APPDATA%` ni tu configuración de Google Drive.
+## Documentación
 
-### Opción B — Compilación local en Windows 11
-Requiere Node.js 20+, Rust (`rustup`) y Visual Studio C++ Build Tools:
-
-```powershell
-.\apps\desktop\scripts\build-windows.ps1
-```
-
-## Documentación Adicional
-
-- [Configuración de Google Drive OAuth 2.0 (3 min)](docs/google-drive-setup.md)
-- [Esquema compartido `portfolio.json` v1](docs/portfolio-schema.v1.json)
-- [Hoja de ruta Android (Fase 2)](docs/android-phase2-blueprint.md)
+- [Configuración de Google Drive privado (`appDataFolder`) — Windows + Android](docs/google-drive-setup.md)
+- [Esquema compartido `portfolio.json` v2](docs/portfolio-schema.v2.json)

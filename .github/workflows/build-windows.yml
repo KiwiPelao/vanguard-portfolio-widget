@@ -3,7 +3,12 @@ name: Build Windows Widget
 on:
   push:
     branches: [main]
-    tags: ["v*"]
+    paths:
+      - "apps/desktop/**"
+      - "packages/core/**"
+      - "package.json"
+      - "package-lock.json"
+      - ".github/workflows/build-windows.yml"
   workflow_dispatch:
 
 permissions:

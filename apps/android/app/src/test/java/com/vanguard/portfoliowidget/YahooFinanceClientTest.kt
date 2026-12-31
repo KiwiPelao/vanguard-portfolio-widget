@@ -1,0 +1,73 @@
+package com.vanguard.portfoliowidget
+
+import com.vanguard.portfoliowidget.data.GitHubApkUpdater
+import com.vanguard.portfoliowidget.data.YahooFinanceClient
+import com.vanguard.portfoliowidget.domain.FundNavSeries
+import com.vanguard.portfoliowidget.domain.NavPoint
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class YahooFinanceClientTest {
+
+    @Test
+    fun parsesYahooChartAndSkipsNulls() {
+        val json = """
+            {
+              "chart": {
+                "result": [{
+                  "meta": { "currency": "EUR" },
+                  "timestamp": [1766966400, 1767052800, 1767052800],
+                  "indicators": { "quote": [{ "close": [611.51724, null, 613.26591] }] }
+                }]
+              }
+            }
+        """.trimIndent()
+        val (series, ccy) = YahooFinanceClient.parseYahooChartWithCurrency("IE00BFPM9V94", "0P00011HBK.F", json)
+        assertEquals("EUR", ccy)
+        assertEquals(2, series.points.size)
+        assertEquals(611.5172, series.points[0].nav, 0.0001)
+        assertEquals(613.2659, series.points[1].nav, 0.0001)
+    }
+
+    @Test
+    fun convertsUsdAndGbpPenceToEur() {
+        val usd = FundNavSeries(
+            isin = "VOO",
+            source = "yahoo",
+            points = listOf(NavPoint("2026-01-02", 100.0), NavPoint("2026-01-05", 110.0)),
+        )
+        val usdFx = FundNavSeries("USDEUR=X", "yahoo", points = listOf(NavPoint("2026-01-02", 0.90)))
+        val outUsd = YahooFinanceClient.convertSeriesToEur(usd, "USD", usdFx)
+        assertEquals(90.0, outUsd.points[0].nav, 0.001)
+        assertEquals(99.0, outUsd.points[1].nav, 0.001)
+
+        val gbpPence = FundNavSeries("VUAG.L", "yahoo", points = listOf(NavPoint("2026-01-02", 8000.0)))
+        val gbpFx = FundNavSeries("GBPEUR=X", "yahoo", points = listOf(NavPoint("2026-01-02", 1.20)))
+        val outGbp = YahooFinanceClient.convertSeriesToEur(gbpPence, "GBp", gbpFx)
+        assertEquals(96.0, outGbp.points[0].nav, 0.001)
+    }
+
+    @Test
+    fun parsesYahooSearchAndFtFallbackAndSemVer() {
+        val searchJson = """
+            { "quotes": [
+              {"symbol": "VWCE.DE", "shortname": "Vanguard FTSE All-World", "quoteType": "ETF", "exchDisp": "XETRA"},
+              {"symbol": "EURUSD=X", "shortname": "EUR/USD", "quoteType": "CURRENCY", "exchDisp": "CCY"}
+            ]}
+        """.trimIndent()
+        val hits = YahooFinanceClient.parseYahooSearchJson(searchJson)
+        assertEquals(1, hits.size)
+        assertEquals("VWCE.DE", hits[0].symbol)
+
+        val html = """<li><span class="mod-ui-data-list__label">Price (EUR)</span><span>1,234.56</span></li><div>As of Nov 30 2026.</div>"""
+        val pt = YahooFinanceClient.parseFtSummaryHtml(html)
+        assertEquals(1234.56, pt.nav, 0.001)
+        assertEquals("2026-11-30", pt.date)
+
+        assertTrue(GitHubApkUpdater.isNewerSemVer("1.0.0", "1.0.1"))
+        assertTrue(GitHubApkUpdater.isNewerSemVer("1.0.0", "android-v1.1.0"))
+        assertFalse(GitHubApkUpdater.isNewerSemVer("1.1.0", "1.0.9"))
+    }
+}

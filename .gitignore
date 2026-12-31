@@ -13,4 +13,12 @@ drive_tokens.json
 .DS_Store
 Thumbs.db
 *.key
+*.jks
+*.keystore
+apps/android/local.properties
+apps/android/.gradle/
+apps/android/build/
+apps/android/app/build/
+
+
 

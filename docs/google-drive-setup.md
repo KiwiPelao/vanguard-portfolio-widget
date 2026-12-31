@@ -1,57 +1,48 @@
-# Configuración de Google Drive OAuth 2.0 (3 minutos)
+# Configuración de Google Drive privado (`appDataFolder`) — Windows + Android
 
-El widget funciona **100 % offline-first desde el primer instante** con tu cartera precargada (`44/27/11/10/8`). Si deseas sincronizar `Fondos/portfolio.json` automáticamente entre **Windows 11 (Fase 1)** y **Android (Fase 2)**, necesitas crear un **Client ID OAuth 2.0 gratuito** en tu propia cuenta de Google Cloud.
+A partir de **Windows `v1.3.0`** y **Android `v1.0.0`**, cada miembro de tu familia inicia sesión con **su propia cuenta de Google** y sus carteras (`portfolio.json` v2) se guardan en el espacio privado oculto **`appDataFolder`** de su propio Google Drive.
 
-> No tiene coste, no requiere tarjeta de crédito ni servidores externos: el widget se autentica directamente desde tu ordenador contra Google con **OAuth 2.0 + PKCE**.
-
-## Paso 1: Crear un proyecto en Google Cloud Console
-
-1. Entra en [Google Cloud Console](https://console.cloud.google.com/).
-2. Pulsa el selector de proyectos (arriba a la izquierda) → **Nuevo proyecto**.
-3. Llámalo `Vanguard Portfolio Widget` y pulsa **Crear**.
-
-## Paso 2: Habilitar la API de Google Drive
-
-1. Ve a **APIs y servicios → Biblioteca**.
-2. Busca **Google Drive API**.
-3. Pulsa **Habilitar**.
-
-## Paso 3: Configurar la pantalla de consentimiento OAuth
-
-1. Ve a **APIs y servicios → Pantalla de consentimiento de OAuth** (o **Google Auth Platform → Branding / Audience**).
-2. Selecciona **Externo** (si usas cuenta personal `@gmail.com`) y completa:
-   - Nombre de la aplicación: `Vanguard Portfolio Widget`
-   - Correo de asistencia y contacto: tu correo `@gmail.com`.
-3. En **Público / Usuarios de prueba**, añade tu propia dirección `@gmail.com`.
-4. En **Acceso a los datos (Scopes)**, añade únicamente el permiso mínimo:
-   - `https://www.googleapis.com/auth/drive.file` *(solo accede a los archivos creados o abiertos por esta app, nunca al resto de tu Drive)*.
-
-## Paso 4: Crear el Client ID para Windows 11 (Escritorio)
-
-1. Ve a **APIs y servicios → Credenciales → Crear credenciales → ID de cliente de OAuth**.
-2. Tipo de aplicación: **Aplicación de escritorio** (*Desktop app*).
-3. Nombre: `Vanguard Widget Windows 11`.
-4. Pulsa **Crear** y copia el **ID de cliente** (termina en `.apps.googleusercontent.com`).
-   *(En aplicaciones nativas con PKCE no se requiere ni se debe exponer el Client Secret; aunque Google lo muestre, el widget en Rust usa el flujo PKCE seguro sin secreto incrustado).*
-
-## Paso 5: Conectar el widget
-
-1. Abre el widget → icono de **Ajustes (⚙)** → pestaña **Google Drive**.
-2. Pega tu **Client ID**.
-3. Comprueba que el **ID de carpeta** es `1KUNz_tJOzgFGZ9WaGw9mleyukMwCx789` (tu carpeta `Fondos/`).
-4. Pulsa **Conectar Google Drive**. Se abrirá tu navegador para autorizar el acceso y volverá automáticamente a `http://127.0.0.1:<puerto>/callback`.
+- **Aislamiento total:** Nadie puede ver, leer ni pisar las carteras de los demás familiares.
+- **Sin coste ni servidor propio:** Scope **no sensible** (`https://www.googleapis.com/auth/drive.appdata`), sin tarjeta de crédito y hasta 100 usuarios de prueba gratis.
+- **Sin bloqueos:** También puedes usar **Exportar / Importar `portfolio.json`** desde *Ajustes → Drive* sin conectar Google Cloud.
 
 ---
 
-## Nota para acceso a un `portfolio.json` creado fuera de la app
+## Paso 1: Crear 1 único proyecto gratuito en Google Cloud Console
 
-Como el scope `drive.file` es muy restrictivo por seguridad:
-- Si `portfolio.json` fue creado manualmente o por otra herramienta, el widget usará `drive.file` para crear/actualizar el archivo **gestionado por el widget** dentro de `Fondos/portfolio.json`.
-- Si deseas que la app lea directamente un archivo `portfolio.json` subido previamente desde Drive web sin recrearlo, selecciona `https://www.googleapis.com/auth/drive` (solo lectura/escritura personal bajo tu propia credencial) o deja que el widget suba su versión una primera vez y Android (Fase 2) lea ese mismo `fileId`.
+1. Entra en [Google Cloud Console](https://console.cloud.google.com/) con tu cuenta de Google.
+2. Arriba a la izquierda → **Nuevo proyecto** → llámalo `Vanguard Portfolio Widget` → **Crear**.
+3. Ve a **APIs y servicios → Biblioteca**, busca **Google Drive API** y pulsa **Habilitar**.
 
-## Fase 2 (Android)
+## Paso 2: Configurar la pantalla de consentimiento OAuth
 
-Cuando construyamos el widget Android, añadiremos en este mismo proyecto de Google Cloud un segundo ID de cliente de tipo **Android**, indicando:
-- **Nombre del paquete**: `com.vanguard.portfoliowidget`
-- **Huella SHA-1** de firma del APK.
-Así ambos dispositivos compartirán exactamente el mismo archivo `Fondos/portfolio.json`.
+1. Ve a **APIs y servicios → Pantalla de consentimiento de OAuth** (o **Google Auth Platform → Branding / Audience**).
+2. Tipo: **Externo**, nombre `Vanguard Portfolio Widget` y tu correo como contacto.
+3. En **Usuarios de prueba** (*Test users*), añade tu Gmail y los Gmail de tus familiares.
+4. En **Acceso a los datos (Scopes)**, añade únicamente:
+   - `https://www.googleapis.com/auth/drive.appdata` *(no sensible)*
+   - `email`
+
+## Paso 3: Credencial para Android (`v1.0.0`, cero secretos)
+
+1. Ve a **APIs y servicios → Credenciales → Crear credenciales → ID de cliente de OAuth**.
+2. Tipo de aplicación: **Android**.
+3. Rellena exactamente estos dos valores (el SHA-1 corresponde a la keystore oficial con la que GitHub Actions firma los APKs):
+   - **Nombre del paquete:** `com.vanguard.portfoliowidget`
+   - **Huella digital del certificado SHA-1:** `D1:7C:B7:D6:AD:61:15:FD:C2:1D:C7:9E:16:C6:7B:DF:7D:9C:0C:F5`
+4. Pulsa **Crear**. *Listo: Android ya puede sincronizar en 1 toque con `AuthorizationClient` sin introducir ninguna clave en el móvil.*
+
+## Paso 4: Credencial para Windows 11 (`v1.3.0+`)
+
+1. En **Credenciales → Crear credenciales → ID de cliente de OAuth**, elige **Aplicación de escritorio** (*Desktop app*).
+2. Copia el **Client ID** y el **Client Secret**.
+3. **Opción cómoda para toda la familia (1 clic sin pegar nada):** en tu repositorio GitHub → *Settings → Secrets and variables → Actions*, añade dos secretos:
+   - `GOOGLE_OAUTH_DESKTOP_CLIENT_ID`
+   - `GOOGLE_OAUTH_DESKTOP_CLIENT_SECRET`
+   *(En la siguiente compilación de Windows quedarán inyectados en el binario de forma segura y tu familia solo pulsará **«Conectar con Google»**.)*
+4. **Opción manual:** también puedes pegarlos en *Ajustes → Drive → Credenciales OAuth de escritorio* (se guardan únicamente en `%APPDATA%` de tu PC).
+
+---
+
+> [!NOTE]
+> Cuando la app esté en modo *En prueba*, Google puede pedir reautenticación periódica en clientes de escritorio. Al usar únicamente scopes no sensibles (`drive.appdata`), las credenciales de Android y Windows funcionan aisladas por cuenta sin requerir carpetas ni IDs manuales.
