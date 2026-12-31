@@ -17,7 +17,7 @@ mod imp {
     use windows::Win32::UI::WindowsAndMessaging::{
         GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, HWND_BOTTOM,
         HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, WINDOWPOS,
-        WM_WINDOWPOSCHANGING, WS_EX_TOOLWINDOW,
+        WM_WINDOWPOSCHANGING, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
     };
 
     static PINNED_STATE: AtomicBool = AtomicBool::new(true);
@@ -44,7 +44,7 @@ mod imp {
             let hwnd = HWND(hwnd_raw.0);
             unsafe {
                 let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-                let desired = ex_style | (WS_EX_TOOLWINDOW.0 as isize);
+                let desired = (ex_style | (WS_EX_TOOLWINDOW.0 as isize)) & !(WS_EX_APPWINDOW.0 as isize);
                 SetWindowLongPtrW(hwnd, GWL_EXSTYLE, desired);
 
                 if !SUBCLASS_INSTALLED.swap(true, Ordering::SeqCst) {
