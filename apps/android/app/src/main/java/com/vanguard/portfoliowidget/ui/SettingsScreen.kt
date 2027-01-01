@@ -201,7 +201,13 @@ fun SettingsScreen(
             Button(
                 onClick = {
                     val normalizedPortfolios = draft.portfolios.map { p ->
-                        val norm = PortfolioAnalytics.sortHoldingsByWeight(PortfolioAnalytics.normalizeWeights(p.funds))
+                        val sanitized = p.funds.map { f ->
+                            f.copy(
+                                shortName = f.shortName.trim().ifEmpty { f.symbol },
+                                category = f.category.trim().ifEmpty { "Activo" },
+                            )
+                        }
+                        val norm = PortfolioAnalytics.sortHoldingsByWeight(PortfolioAnalytics.normalizeWeights(sanitized))
                         val funds = if (p.id == activePf.id && autoDistribute && p.contributions.totalContributedEur > 0) {
                             PortfolioAnalytics.distributeSharesByWeights(p.contributions.totalContributedEur, norm, localNavs)
                         } else norm
@@ -355,15 +361,56 @@ fun SettingsScreen(
                                 .padding(10.dp),
                             verticalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(f.shortName, color = OledColors.TextPrimary, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold)
-                                    val fxNote = if (!f.currency.equals("EUR", ignoreCase = true)) " · ${f.currency}→€" else ""
-                                    Text(
-                                        "${f.category}$fxNote${if (posEur > 0) " · ${Formatters.formatEurES(posEur, decimals = 0)}" else ""}",
-                                        color = OledColors.TextSecondary,
-                                        fontSize = 11.sp,
+                            Row(
+                                verticalAlignment = Alignment.Top,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Column(
+                                    modifier = Modifier.weight(1f),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    OutlinedTextField(
+                                        value = f.shortName,
+                                        onValueChange = { next ->
+                                            val safe = next.take(48)
+                                            updateActivePf { p ->
+                                                p.copy(funds = p.funds.mapIndexed { i, h -> if (i == idx) h.copy(shortName = safe) else h })
+                                            }
+                                        },
+                                        label = { Text("Nombre visible", fontSize = 10.sp) },
+                                        singleLine = true,
+                                        textStyle = TextStyle(fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = OledColors.TextPrimary),
+                                        modifier = Modifier.fillMaxWidth(),
+                                        colors = oledFieldColors(),
                                     )
+                                    val fxNote = if (!f.currency.equals("EUR", ignoreCase = true)) " · ${f.currency}→€" else ""
+                                    val metaTag = "$fxNote${if (posEur > 0) " · ${Formatters.formatEurES(posEur, decimals = 0)}" else ""}"
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    ) {
+                                        OutlinedTextField(
+                                            value = f.category,
+                                            onValueChange = { next ->
+                                                val safe = next.take(48)
+                                                updateActivePf { p ->
+                                                    p.copy(funds = p.funds.mapIndexed { i, h -> if (i == idx) h.copy(category = safe) else h })
+                                                }
+                                            },
+                                            label = { Text("Etiqueta / categoría", fontSize = 10.sp) },
+                                            singleLine = true,
+                                            textStyle = TextStyle(fontSize = 11.5.sp, color = OledColors.TextSecondary),
+                                            modifier = Modifier.weight(1f),
+                                            colors = oledFieldColors(),
+                                        )
+                                        if (metaTag.isNotEmpty()) {
+                                            Text(
+                                                text = metaTag.trimStart(' ', '·'),
+                                                style = tabularStyle(TextStyle(fontSize = 10.sp, color = OledColors.TextTertiary)),
+                                                maxLines = 1,
+                                            )
+                                        }
+                                    }
                                 }
                                 if (activePf.funds.size > 1) {
                                     IconButton(
@@ -534,7 +581,12 @@ fun SettingsScreen(
                                         .padding(vertical = 8.dp),
                                     contentAlignment = Alignment.Center,
                                 ) {
-                                    Text(r, color = if (selected) OledColors.TextPrimary else OledColors.TextSecondary, fontSize = 12.sp)
+                                    Text(
+                                        r,
+                                        color = if (selected) OledColors.TextPrimary else OledColors.TextSecondary,
+                                        fontSize = 10.5.sp,
+                                        maxLines = 1,
+                                    )
                                 }
                             }
                         }
@@ -849,7 +901,7 @@ private fun CardBox(content: @Composable () -> Unit) {
 }
 
 @Composable
-private fun oledFieldColors() = OutlinedTextFieldDefaults.colors(
+internal fun oledFieldColors() = OutlinedTextFieldDefaults.colors(
     focusedTextColor = OledColors.TextPrimary,
     unfocusedTextColor = OledColors.TextPrimary,
     focusedBorderColor = Color(0x55FFFFFF),

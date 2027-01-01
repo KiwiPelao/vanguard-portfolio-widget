@@ -15,6 +15,8 @@ import com.vanguard.portfoliowidget.data.YahooFinanceClient
 import com.vanguard.portfoliowidget.domain.ALL_PORTFOLIOS_ID
 import com.vanguard.portfoliowidget.domain.AssetQuoteMeta
 import com.vanguard.portfoliowidget.domain.AssetTerLookup
+import com.vanguard.portfoliowidget.domain.CustomFactsheetOverride
+import com.vanguard.portfoliowidget.domain.ExternalHoldingsData
 import com.vanguard.portfoliowidget.domain.FundNavSeries
 import com.vanguard.portfoliowidget.domain.PortfolioAnalytics
 import com.vanguard.portfoliowidget.domain.PortfolioConfigV2
@@ -406,6 +408,40 @@ class PortfolioViewModel(application: Application) : AndroidViewModel(applicatio
             s.symbol?.let { out[it] = last }
         }
         return out
+    }
+
+    suspend fun fetchAssetHoldings(
+        symbol: String,
+        name: String = "",
+        isin: String? = null,
+        ftSymbol: String? = null,
+        forceRefresh: Boolean = false,
+    ): ExternalHoldingsData =
+        repo.fetchAssetHoldings(symbol, name, isin, ftSymbol, forceRefresh)
+
+    fun saveCustomFactsheet(holdingId: String, override: CustomFactsheetOverride?) {
+        viewModelScope.launch {
+            val current = _state.value.config
+            val eff = PortfolioAnalytics.resolveEffectivePortfolio(current, seriesMap = _state.value.seriesMap)
+            val matchSym = eff.entry.funds.firstOrNull { it.id == holdingId }?.symbol?.uppercase()
+            val patched = current.copy(
+                portfolios = current.portfolios.map { p ->
+                    p.copy(
+                        funds = p.funds.map { f ->
+                            if (f.id == holdingId || (matchSym != null && f.symbol.uppercase() == matchSym)) {
+                                f.copy(customFactsheet = override)
+                            } else {
+                                f
+                            }
+                        },
+                    )
+                },
+            )
+            val saved = repo.saveConfig(patched, notifyWidgets = true)
+            _state.update { it.copy(config = saved) }
+            recomputeAnalytics()
+            showToast(if (override != null) "Ficha manual guardada" else "Restablecida ficha automática")
+        }
     }
 
     fun showToast(msg: String) {

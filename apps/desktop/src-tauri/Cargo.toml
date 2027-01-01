@@ -1,6 +1,6 @@
 [package]
 name = "vanguard-portfolio-widget"
-version = "1.4.0"
+version = "1.5.0"
 edition = "2021"
 description = "Minimalist Apple Stocks-style Vanguard portfolio desktop widget for Windows 11"
 

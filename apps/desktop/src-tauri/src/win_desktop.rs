@@ -23,6 +23,7 @@ mod imp {
     };
 
     static PINNED_STATE: AtomicBool = AtomicBool::new(false);
+    static TOPMOST_STATE: AtomicBool = AtomicBool::new(false);
     static SUBCLASS_INSTALLED: AtomicBool = AtomicBool::new(false);
     const SUBCLASS_ID: usize = 0x5641_4E47; // "VANG"
 
@@ -34,9 +35,13 @@ mod imp {
         _uid: usize,
         _ref_data: usize,
     ) -> LRESULT {
-        if msg == WM_WINDOWPOSCHANGING && PINNED_STATE.load(Ordering::Relaxed) && lparam.0 != 0 {
+        if msg == WM_WINDOWPOSCHANGING && lparam.0 != 0 {
             let wp = &mut *(lparam.0 as *mut WINDOWPOS);
-            wp.hwndInsertAfter = HWND_BOTTOM;
+            if PINNED_STATE.load(Ordering::Relaxed) {
+                wp.hwndInsertAfter = HWND_BOTTOM;
+            } else if TOPMOST_STATE.load(Ordering::Relaxed) {
+                wp.hwndInsertAfter = HWND_TOPMOST;
+            }
         }
         DefSubclassProc(hwnd, msg, wparam, lparam)
     }
@@ -55,7 +60,9 @@ mod imp {
 
     pub fn set_window_mode(window: &WebviewWindow, mode: &str) {
         let pinned = mode == "desktop_pinned";
+        let topmost = mode == "always_on_top";
         PINNED_STATE.store(pinned, Ordering::SeqCst);
+        TOPMOST_STATE.store(topmost, Ordering::SeqCst);
         if let Ok(hwnd_raw) = window.hwnd() {
             let hwnd = HWND(hwnd_raw.0);
             unsafe {

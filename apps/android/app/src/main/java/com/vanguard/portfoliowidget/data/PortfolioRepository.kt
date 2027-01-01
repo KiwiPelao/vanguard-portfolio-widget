@@ -6,7 +6,10 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.vanguard.portfoliowidget.domain.ALL_PORTFOLIOS_ID
 import com.vanguard.portfoliowidget.domain.AppJson
+import com.vanguard.portfoliowidget.domain.BENCHMARK_SERIES_KEY
+import com.vanguard.portfoliowidget.domain.ExternalHoldingsData
 import com.vanguard.portfoliowidget.domain.FundNavSeries
+import com.vanguard.portfoliowidget.domain.HoldingsCacheFile
 import com.vanguard.portfoliowidget.domain.NavCacheFile
 import com.vanguard.portfoliowidget.domain.PortfolioConfigV2
 import com.vanguard.portfoliowidget.domain.PrettyJson
@@ -35,8 +38,10 @@ class PortfolioRepository(private val context: Context) {
     private val backupFile = File(context.filesDir, "portfolio.backup.json")
     private val v1BackupFile = File(context.filesDir, "portfolio.v1.backup.json")
     private val navCacheFile = File(context.filesDir, "nav_cache.json")
+    private val holdingsCacheFile = File(context.filesDir, "holdings_cache.json")
 
     private val cacheTtlSeconds = 4L * 60L * 60L
+    private val holdingsCacheTtlSeconds = 7L * 24L * 60L * 60L
 
     private fun portfolioKey(widgetId: Int) = stringPreferencesKey("widget_${widgetId}_portfolio_id")
     private fun rangeKey(widgetId: Int) = stringPreferencesKey("widget_${widgetId}_range")
@@ -137,7 +142,8 @@ class PortfolioRepository(private val context: Context) {
         val cached = loadNavCache()
 
         if (!forceRefresh && cached != null && isCacheFresh(cached)) {
-            val allPresent = specs.all { cached.series.containsKey(it.id) }
+            val allPresent = specs.all { cached.series.containsKey(it.id) } &&
+                cached.series.containsKey(BENCHMARK_SERIES_KEY)
             if (allPresent) {
                 return NavFetchOutcome(
                     series = cached.series,
@@ -183,6 +189,57 @@ class PortfolioRepository(private val context: Context) {
                 }
             }
         }
+    }
+
+    private fun isHoldingsFresh(data: ExternalHoldingsData): Boolean {
+        val ts = runCatching { Instant.parse(data.fetchedAt) }.getOrNull() ?: return false
+        val age = Duration.between(ts, Instant.now()).seconds
+        return age in 0..holdingsCacheTtlSeconds
+    }
+
+    suspend fun loadHoldingsCache(): HoldingsCacheFile = withContext(Dispatchers.IO) {
+        if (holdingsCacheFile.exists()) {
+            runCatching {
+                return@withContext AppJson.decodeFromString(
+                    HoldingsCacheFile.serializer(),
+                    holdingsCacheFile.readText(),
+                )
+            }
+        }
+        HoldingsCacheFile()
+    }
+
+    suspend fun fetchAssetHoldings(
+        symbol: String,
+        name: String = "",
+        isin: String? = null,
+        ftSymbol: String? = null,
+        forceRefresh: Boolean = false,
+    ): ExternalHoldingsData {
+        val cacheKey = isin?.trim()?.takeIf { it.isNotEmpty() }?.uppercase()
+            ?: symbol.trim().uppercase()
+        val cache = loadHoldingsCache()
+        val cached = cache.items[cacheKey]
+        if (!forceRefresh && cached != null && isHoldingsFresh(cached)) {
+            return cached
+        }
+        val fetched = runCatching {
+            YahooFinanceClient.fetchAssetHoldings(symbol, name, isin, ftSymbol)
+        }.getOrNull()
+
+        if (fetched != null && (fetched.topHoldings.isNotEmpty() || fetched.sectors.isNotEmpty() || fetched.markets.isNotEmpty())) {
+            val stamped = fetched.copy(key = cacheKey, fetchedAt = Instant.now().toString())
+            val nextItems = cache.items.toMutableMap().apply { put(cacheKey, stamped) }
+            withContext(Dispatchers.IO) {
+                runCatching {
+                    holdingsCacheFile.writeText(
+                        AppJson.encodeToString(HoldingsCacheFile.serializer(), HoldingsCacheFile(nextItems)),
+                    )
+                }
+            }
+            return stamped
+        }
+        return cached ?: ExternalHoldingsData(key = cacheKey, source = "ft", fetchedAt = Instant.now().toString())
     }
 
     suspend fun getWidgetBinding(widgetId: Int): WidgetBinding {

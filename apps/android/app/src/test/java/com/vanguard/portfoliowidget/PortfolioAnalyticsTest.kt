@@ -149,4 +149,115 @@ class PortfolioAnalyticsTest {
         assertFalse(full.weightedOcfPartial)
         assertEquals(0.8 * 0.01 + 0.1 * 0.001, full.weightedOcf ?: 0.0, 0.00001)
     }
+
+    private fun makeSyntheticPoints(startYear: Int, years: Double, dailyRate: Double): List<NavPoint> {
+        val out = mutableListOf<NavPoint>()
+        var dt = java.time.LocalDate.of(startYear, 1, 2)
+        val end = dt.plusDays((years * 365.0).toLong())
+        var nav = 100.0
+        var i = 0
+        while (!dt.isAfter(end)) {
+            if (dt.dayOfWeek != java.time.DayOfWeek.SATURDAY && dt.dayOfWeek != java.time.DayOfWeek.SUNDAY) {
+                if (i > 0) nav *= 1.0 + dailyRate + kotlin.math.sin(i * 0.4) * 0.004
+                out.add(NavPoint(dt.toString(), nav))
+                i++
+            }
+            dt = dt.plusDays(1)
+        }
+        return out
+    }
+
+    @Test
+    fun resolves5AAndWeightsAllPortfoliosByLiveEurValue() {
+        val longPts = makeSyntheticPoints(2019, 7.2, 0.0002)
+        val idx5 = PortfolioAnalytics.resolveRangeStartIndex(longPts.map { it.date }, "5A")
+        assertTrue(longPts[idx5].date.startsWith("2021-"))
+
+        val pfA = PortfolioEntry(
+            id = "pf-a",
+            name = "INDEXA",
+            contributions = ContributionsConfig(5000.0),
+            funds = listOf(
+                AssetHoldingConfig(id = "IE00BFPM9V94", symbol = "0P00011HBK.F", isin = "IE00BFPM9V94", name = "US 500", shortName = "US 500", category = "RV", targetWeight = 1.0, shares = 20.0),
+            ),
+        )
+        val pfB = PortfolioEntry(
+            id = "pf-b",
+            name = "BANKINTER",
+            contributions = ContributionsConfig(5000.0),
+            funds = listOf(
+                AssetHoldingConfig(id = "EXT", symbol = "EXT.F", name = "External", shortName = "External", category = "Fondo", targetWeight = 1.0, shares = 0.0),
+            ),
+        )
+        val cfg = createDefaultConfigV2().copy(activePortfolioId = ALL_PORTFOLIOS_ID, portfolios = listOf(pfA, pfB))
+        val navs = seriesOf(
+            "IE00BFPM9V94" to listOf("2025-12-30" to 100.0, "2025-12-31" to 100.0, "2026-01-02" to 101.0), // live EUR = 2020
+            "EXT" to listOf("2025-12-30" to 50.0, "2025-12-31" to 50.0, "2026-01-02" to 51.0), // contrib fallback = 5000
+        )
+        val eff = PortfolioAnalytics.resolveEffectivePortfolio(cfg, ALL_PORTFOLIOS_ID, navs)
+        assertEquals(2, eff.portfolioBreakdown.size)
+        val shareA = eff.portfolioBreakdown[0].weightRatio
+        val shareB = eff.portfolioBreakdown[1].weightRatio
+        assertEquals(2020.0 / 7020.0, shareA, 0.001)
+        assertEquals(5000.0 / 7020.0, shareB, 0.001)
+
+        val summary = PortfolioAnalytics.compute(navs, cfg, "YTD")
+        assertTrue(summary.dailyReturnPct > 1.5) // not zero-weighted on shareless pfB
+        assertEquals(2, summary.portfolioBreakdown.size)
+        assertTrue(summary.funds.all { it.hasFactsheet })
+    }
+
+    @Test
+    fun computesFactsheetRiskMetricsCompositePortfolioAndManualParsing() {
+        val longPts = makeSyntheticPoints(2016, 10.5, 0.0003)
+        val shortPts = makeSyntheticPoints(2024, 2.0, 0.0004)
+        val shortMetrics = FactsheetAnalytics.computeHorizonMetrics(shortPts, shortPts, 0.02)
+        assertEquals("1A", shortMetrics[0].horizon)
+        assertTrue((shortMetrics[0].annualizedReturnPct ?: 0.0) != 0.0)
+        assertEquals(1.0, shortMetrics[0].beta ?: 0.0, 0.02)
+        assertNull(shortMetrics[1].annualizedReturnPct)
+        assertNull(shortMetrics[2].annualizedReturnPct)
+        assertNull(shortMetrics[3].annualizedReturnPct)
+
+        val longMetrics = FactsheetAnalytics.computeHorizonMetrics(longPts, longPts, 0.02)
+        assertTrue(longMetrics.all { it.annualizedReturnPct != null && it.volatilityPct != null })
+
+        val parsed = FactsheetAnalytics.parseManualWeightsText("Apple Inc. ; 8,5%\nMicrosoft\t6.2%\nNVIDIA Corp.  5.1%")
+        assertEquals(3, parsed.size)
+        assertEquals("Apple Inc.", parsed[0].name)
+        assertEquals(8.5, parsed[0].weightPct, 0.01)
+
+        val pf = PortfolioEntry(
+            id = "pf-comp",
+            name = "Mix",
+            funds = listOf(
+                AssetHoldingConfig(id = "IE00BFPM9V94", symbol = "0P00011HBK.F", isin = "IE00BFPM9V94", name = "US 500", shortName = "US 500", category = "RV", targetWeight = 0.6, shares = 0.0),
+                AssetHoldingConfig(
+                    id = "EXT",
+                    symbol = "EXT.F",
+                    name = "Ext Fund",
+                    shortName = "Ext",
+                    category = "Fondo",
+                    targetWeight = 0.4,
+                    shares = 0.0,
+                    customFactsheet = CustomFactsheetOverride(
+                        topHoldings = listOf(NameWeight("Apple Inc.", 10.0)),
+                        sectors = listOf(NameWeight("Technology", 50.0)),
+                        markets = listOf(NameWeight("United States", 80.0)),
+                    ),
+                ),
+            ),
+        )
+        val map = mapOf(
+            "IE00BFPM9V94" to FundNavSeries("IE00BFPM9V94", "test", points = longPts),
+            "EXT" to FundNavSeries("EXT", "test", points = longPts),
+            BENCHMARK_SERIES_KEY to FundNavSeries(BENCHMARK_SERIES_KEY, "test", points = longPts),
+        )
+        val view = FactsheetAnalytics.buildPortfolioFactsheetView("Mix", pf, null, map, emptyMap())
+        assertEquals("portfolio", view.kind)
+        assertEquals(100, view.coveragePct)
+        assertTrue(view.topHoldings.isNotEmpty())
+        assertTrue(view.sectors.isNotEmpty())
+        assertTrue(view.markets.isNotEmpty())
+    }
 }

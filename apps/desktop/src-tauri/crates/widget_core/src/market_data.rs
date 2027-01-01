@@ -1,7 +1,7 @@
 use crate::types::{
-    find_default_fund, find_default_fund_by_symbol, AssetFetchSpec, AssetQuoteMeta,
-    AssetTerLookup, FundNavSeries, NavCacheFile, NavFetchResult, NavPoint, WidgetError,
-    YahooSearchHit,
+    find_default_fund, find_default_fund_by_symbol, AssetFetchSpec, AssetHoldingsData,
+    AssetQuoteMeta, AssetTerLookup, FundNavSeries, NameWeight, NavCacheFile, NavFetchResult,
+    NavPoint, WidgetError, YahooSearchHit, BENCHMARK_SERIES_KEY,
 };
 use chrono::{DateTime, NaiveDate, TimeZone, Utc};
 use regex::Regex;
@@ -452,6 +452,363 @@ pub async fn lookup_asset_ter(
     resolve_ft_fund_ter(&client, symbol, name, isin_hint, instrument_type).await
 }
 
+fn strip_html_tags(input: &str) -> String {
+    let tag_re = Regex::new(r"<[^>]+>").unwrap();
+    let ws_re = Regex::new(r"\s+").unwrap();
+    let no_tags = tag_re.replace_all(input, " ");
+    let decoded = no_tags
+        .replace("&amp;", "&")
+        .replace("&nbsp;", " ")
+        .replace("&#39;", "'")
+        .replace("&quot;", "\"");
+    ws_re.replace_all(decoded.trim(), " ").to_string()
+}
+
+fn parse_pct_cell(cell: &str) -> Option<f64> {
+    let re = Regex::new(r"([0-9]+(?:\.[0-9]+)?)\s*%").ok()?;
+    let trimmed = cell.trim();
+    // Skip signed 1-year return cells like "+25.65%" or "-5.44%"
+    if trimmed.starts_with('+') || trimmed.starts_with('-') {
+        return None;
+    }
+    let cap = re.captures(trimmed)?;
+    let val: f64 = cap.get(1)?.as_str().parse().ok()?;
+    if val.is_finite() && (0.0..=100.0).contains(&val) {
+        Some((val * 100.0).round() / 100.0)
+    } else {
+        None
+    }
+}
+
+fn parse_table_rows(table_html: &str) -> Vec<Vec<String>> {
+    let tr_re = Regex::new(r"(?is)<tr[^>]*>(.*?)</tr>").unwrap();
+    let cell_re = Regex::new(r"(?is)<t[hd][^>]*>(.*?)</t[hd]>").unwrap();
+    let mut rows = Vec::new();
+    for tr_cap in tr_re.captures_iter(table_html) {
+        let mut cells = Vec::new();
+        if let Some(inner) = tr_cap.get(1) {
+            for c_cap in cell_re.captures_iter(inner.as_str()) {
+                if let Some(c) = c_cap.get(1) {
+                    cells.push(strip_html_tags(c.as_str()));
+                }
+            }
+        }
+        if !cells.is_empty() {
+            rows.push(cells);
+        }
+    }
+    rows
+}
+
+/// Parses Financial Times `/funds/tearsheet/holdings` or `/etfs/tearsheet/holdings` HTML.
+pub fn parse_ft_holdings_html(html: &str, ft_symbol: Option<String>) -> Option<AssetHoldingsData> {
+    let tbl_re = Regex::new(r"(?is)<table[^>]*>(.*?)</table>").ok()?;
+    let ticker_re = Regex::new(r"\s+[A-Z0-9.]{1,8}:[A-Z]{2,5}$").ok()?;
+    let w_re = Regex::new(r"(?i)weightings").ok()?;
+    let t10_re = Regex::new(r"(?i)top 10 holdings").ok()?;
+
+    let mut sectors: Vec<NameWeight> = Vec::new();
+    let mut raw_markets: Vec<NameWeight> = Vec::new();
+    let mut top_holdings: Vec<NameWeight> = Vec::new();
+    let mut top10_total_pct: Option<f64> = None;
+
+    let weightings_pos = w_re.find(html).map(|m| m.start()).unwrap_or(0);
+    let top10_pos = t10_re.find(html).map(|m| m.start()).unwrap_or(html.len());
+
+    // Extract tables inside the Weightings section (Table 1 = sectors, Table 2 = geography)
+    if weightings_pos < top10_pos {
+        let weight_slice = &html[weightings_pos..top10_pos];
+        let tables: Vec<Vec<Vec<String>>> = tbl_re
+            .captures_iter(weight_slice)
+            .filter_map(|c| c.get(1).map(|m| parse_table_rows(m.as_str())))
+            .collect();
+
+        if let Some(sec_rows) = tables.first() {
+            for row in sec_rows {
+                if row.len() >= 2 && !row[0].is_empty() {
+                    if let Some(pct) = parse_pct_cell(&row[1]) {
+                        if pct > 0.0 {
+                            sectors.push(NameWeight {
+                                name: row[0].clone(),
+                                weight_pct: pct,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(geo_rows) = tables.get(1) {
+            for row in geo_rows {
+                if row.len() >= 2 && !row[0].is_empty() {
+                    if let Some(pct) = parse_pct_cell(&row[1]) {
+                        if pct > 0.0 {
+                            raw_markets.push(NameWeight {
+                                name: row[0].clone(),
+                                weight_pct: pct,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Filter out FT parent geographic rollups ONLY when their sub-regions are present
+    let has_any = |names: &[&str]| {
+        raw_markets
+            .iter()
+            .any(|m| names.iter().any(|n| m.name.eq_ignore_ascii_case(n)) && m.weight_pct > 0.0)
+    };
+    let drop_americas = has_any(&["United States", "Canada", "Latin America"]);
+    let drop_asia = has_any(&["Developed Asia", "Emerging Asia", "Japan", "Australasia"]);
+    let drop_europe = has_any(&[
+        "Eurozone",
+        "United Kingdom",
+        "Europe - ex Euro",
+        "Europe - Emerging",
+    ]);
+    let markets: Vec<NameWeight> = raw_markets
+        .into_iter()
+        .filter(|m| {
+            let n = m.name.as_str();
+            if drop_americas && n.eq_ignore_ascii_case("Americas") {
+                return false;
+            }
+            if drop_asia && n.eq_ignore_ascii_case("Greater Asia") {
+                return false;
+            }
+            if drop_europe && n.eq_ignore_ascii_case("Greater Europe") {
+                return false;
+            }
+            true
+        })
+        .collect();
+
+    // Extract Top 10 holdings summary and rows
+    if top10_pos < html.len() {
+        let top_slice = &html[top10_pos..];
+        for cap in tbl_re.captures_iter(top_slice).take(3) {
+            let rows = parse_table_rows(cap.get(1).map(|m| m.as_str()).unwrap_or(""));
+            if top10_total_pct.is_none()
+                && rows
+                    .iter()
+                    .any(|r| r.iter().any(|c| c.to_lowercase().contains("per cent of portfolio")))
+            {
+                for r in &rows {
+                    if r.len() >= 2 && r[0].contains("--") {
+                        top10_total_pct = parse_pct_cell(&r[1]);
+                    }
+                }
+                continue;
+            }
+            if top_holdings.is_empty() {
+                for r in &rows {
+                    if r.len() >= 3 {
+                        if let Some(pct) = parse_pct_cell(&r[2]) {
+                            let clean_name = ticker_re.replace(&r[0], "").trim().to_string();
+                            if !clean_name.is_empty() && pct > 0.0 {
+                                top_holdings.push(NameWeight {
+                                    name: clean_name,
+                                    weight_pct: pct,
+                                });
+                            }
+                        }
+                    } else if r.len() == 2 {
+                        if let Some(pct) = parse_pct_cell(&r[1]) {
+                            let clean_name = ticker_re.replace(&r[0], "").trim().to_string();
+                            if !clean_name.is_empty()
+                                && !clean_name.to_lowercase().contains("category")
+                                && pct > 0.0
+                            {
+                                top_holdings.push(NameWeight {
+                                    name: clean_name,
+                                    weight_pct: pct,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if top_holdings.is_empty() && sectors.is_empty() && markets.is_empty() {
+        return None;
+    }
+
+    top_holdings.truncate(10);
+    if top10_total_pct.is_none() && !top_holdings.is_empty() {
+        let sum: f64 = top_holdings.iter().map(|h| h.weight_pct).sum();
+        top10_total_pct = Some((sum * 10.0).round() / 10.0);
+    }
+
+    Some(AssetHoldingsData {
+        ft_symbol,
+        as_of_date: None,
+        fetched_at: None,
+        top10_total_pct,
+        top_holdings,
+        sectors,
+        markets,
+    })
+}
+
+async fn fetch_ft_holdings_from_url(
+    client: &Client,
+    url: &str,
+    ft_symbol: Option<String>,
+) -> Option<AssetHoldingsData> {
+    let resp = client.get(url).header("Accept", "text/html").send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let html = resp.text().await.ok()?;
+    parse_ft_holdings_html(&html, ft_symbol)
+}
+
+pub async fn fetch_asset_holdings(
+    symbol: &str,
+    name: &str,
+    isin_hint: Option<&str>,
+    ft_symbol_hint: Option<&str>,
+) -> AssetHoldingsData {
+    let Ok(client) = build_http_client() else {
+        return AssetHoldingsData::default();
+    };
+
+    let clean_ft = ft_symbol_hint
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let clean_isin = isin_hint
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_uppercase());
+
+    // 1. Direct tearsheet lookup when ftSymbol or ISIN is known
+    let mut direct_urls: Vec<(String, String)> = Vec::new();
+    if let Some(ref ft_sym) = clean_ft {
+        let enc = urlencoding::encode(ft_sym);
+        direct_urls.push((
+            format!("https://markets.ft.com/data/funds/tearsheet/holdings?s={enc}"),
+            ft_sym.clone(),
+        ));
+        direct_urls.push((
+            format!("https://markets.ft.com/data/etfs/tearsheet/holdings?s={enc}"),
+            ft_sym.clone(),
+        ));
+    }
+    if let Some(ref isin) = clean_isin {
+        let eur_sym = format!("{isin}:EUR");
+        let usd_sym = format!("{isin}:USD");
+        if clean_ft.as_deref() != Some(eur_sym.as_str()) {
+            direct_urls.push((
+                format!(
+                    "https://markets.ft.com/data/funds/tearsheet/holdings?s={}",
+                    urlencoding::encode(&eur_sym)
+                ),
+                eur_sym,
+            ));
+        }
+        if clean_ft.as_deref() != Some(usd_sym.as_str()) {
+            direct_urls.push((
+                format!(
+                    "https://markets.ft.com/data/funds/tearsheet/holdings?s={}",
+                    urlencoding::encode(&usd_sym)
+                ),
+                usd_sym,
+            ));
+        }
+    }
+
+    for (url, sym) in direct_urls {
+        if let Some(data) = fetch_ft_holdings_from_url(&client, &url, Some(sym)).await {
+            return data;
+        }
+    }
+
+    // 2. Fallback to FT search API
+    let mut queries: Vec<String> = Vec::new();
+    if let Some(ref isin) = clean_isin {
+        queries.push(isin.clone());
+    }
+    let trimmed_sym = symbol.trim();
+    if let Some(base) = trimmed_sym.split('.').next() {
+        let b = base.trim();
+        if b.len() >= 2 && !queries.iter().any(|q| q.eq_ignore_ascii_case(b)) {
+            queries.push(b.to_string());
+        }
+    }
+    let short_words: String = name.split_whitespace().take(5).collect::<Vec<_>>().join(" ");
+    if short_words.len() >= 3 && !queries.iter().any(|q| q.eq_ignore_ascii_case(&short_words)) {
+        queries.push(short_words);
+    }
+
+    for q in queries {
+        let search_url = format!(
+            "https://markets.ft.com/data/searchapi/searchsecurities?query={}",
+            urlencoding::encode(&q)
+        );
+        let Ok(resp) = client
+            .get(&search_url)
+            .header("Accept", "application/json")
+            .send()
+            .await
+        else {
+            continue;
+        };
+        if !resp.status().is_success() {
+            continue;
+        }
+        let Ok(body) = resp.text().await else {
+            continue;
+        };
+        let Ok(root) = serde_json::from_str::<Value>(&body) else {
+            continue;
+        };
+        let Some(items) = root.pointer("/data/security").and_then(|v| v.as_array()) else {
+            continue;
+        };
+
+        let mut candidates: Vec<(String, String, u8)> = Vec::new();
+        for item in items {
+            let rel_url = item.get("url").and_then(|v| v.as_str()).unwrap_or("");
+            if !rel_url.contains("/funds/tearsheet/") && !rel_url.contains("/etfs/tearsheet/") {
+                continue;
+            }
+            let ft_sym = item
+                .get("symbol")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let path = rel_url
+                .trim_start_matches('~')
+                .replace("/tearsheet/summary?", "/tearsheet/holdings?");
+            let full_url = format!("https://markets.ft.com/data{path}");
+            let rank = if ft_sym.ends_with(":EUR") {
+                0
+            } else if ft_sym.ends_with(":USD") {
+                1
+            } else {
+                2
+            };
+            candidates.push((full_url, ft_sym, rank));
+        }
+        candidates.sort_by_key(|c| c.2);
+
+        for (full_url, ft_sym, _) in candidates.into_iter().take(3) {
+            if let Some(data) =
+                fetch_ft_holdings_from_url(&client, &full_url, Some(ft_sym)).await
+            {
+                return data;
+            }
+        }
+    }
+
+    AssetHoldingsData::default()
+}
+
 async fn fetch_yahoo_chart_raw(
     client: &Client,
     symbol: &str,
@@ -678,7 +1035,7 @@ pub async fn fetch_assets_in_eur(
         let c = client.clone();
         let sp = spec.clone();
         handles.push(tokio::spawn(async move {
-            let res = fetch_yahoo_chart_raw(&c, &sp.symbol, "5y")
+            let res = fetch_yahoo_chart_raw(&c, &sp.symbol, "10y")
                 .await
                 .and_then(|body| parse_yahoo_chart_with_currency(&sp.id, &sp.symbol, &body));
             (sp, res)
@@ -750,7 +1107,7 @@ pub async fn fetch_assets_in_eur(
         let c = client.clone();
         fx_handles.push(tokio::spawn(async move {
             let pair = format!("{ccy}EUR=X");
-            let res = fetch_yahoo_chart_raw(&c, &pair, "5y")
+            let res = fetch_yahoo_chart_raw(&c, &pair, "10y")
                 .await
                 .and_then(|body| parse_yahoo_chart_with_currency(&pair, &pair, &body));
             (ccy, res)
@@ -777,6 +1134,24 @@ pub async fn fetch_assets_in_eur(
         } else {
             out_series.insert(spec.id, series);
         }
+    }
+
+    // Fetch MSCI World EUR benchmark (EUNL.DE, fallback IWDA.AS) for Beta calculations
+    let mut bench_series: Option<FundNavSeries> = None;
+    for bench_sym in ["EUNL.DE", "IWDA.AS"] {
+        if let Ok(body) = fetch_yahoo_chart_raw(&client, bench_sym, "10y").await {
+            if let Ok((s, _)) = parse_yahoo_chart_with_currency(BENCHMARK_SERIES_KEY, bench_sym, &body) {
+                if !s.points.is_empty() {
+                    bench_series = Some(s);
+                    break;
+                }
+            }
+        }
+    }
+    if let Some(bs) = bench_series {
+        out_series.insert(BENCHMARK_SERIES_KEY.to_string(), bs);
+    } else if let Some(prev_bench) = cached.and_then(|c| c.series.get(BENCHMARK_SERIES_KEY)) {
+        out_series.insert(BENCHMARK_SERIES_KEY.to_string(), prev_bench.clone());
     }
 
     if out_series.is_empty() {
@@ -909,5 +1284,47 @@ mod tests {
             Some("LU0690375182".to_string())
         );
         assert_eq!(extract_isin_from_ft_symbol("VWCE:GER:EUR"), None);
+    }
+
+    #[test]
+    fn parses_ft_holdings_sectors_and_geography() {
+        let html = r#"
+            <h3>Weightings</h3>
+            <table>
+                <tr><td>Technology</td><td>32.24%</td><td>34.10%</td></tr>
+                <tr><td>Healthcare</td><td>17.89%</td><td>11.41%</td></tr>
+            </table>
+            <table>
+                <tr><td>Americas</td><td>79.58%</td><td>64.33%</td></tr>
+                <tr><td>United States</td><td>79.58%</td><td>64.33%</td></tr>
+                <tr><td>Greater Asia</td><td>3.56%</td><td>8.58%</td></tr>
+                <tr><td>Developed Asia</td><td>3.56%</td><td>6.60%</td></tr>
+                <tr><td>Greater Europe</td><td>16.86%</td><td>16.95%</td></tr>
+            </table>
+            <h3>Top 10 holdings</h3>
+            <table>
+                <tr><td>Top 10 holdings as a per cent of portfolio</td></tr>
+                <tr><td>--</td><td>49.40%</td><td>0.00%</td><td>49.40%</td></tr>
+                <tr><td>Category average</td><td>% Net assets</td><td>% Short</td><td>% Long</td></tr>
+            </table>
+            <table>
+                <tr><td>Waters Corp <span>WAT:NYQ</span></td><td>+25.65%</td><td>6.47%</td><td></td></tr>
+                <tr><td>Mastercard Incorporated <span>MA:NYQ</span></td><td>-3.10%</td><td>5.58%</td><td></td></tr>
+            </table>
+        "#;
+        let parsed = parse_ft_holdings_html(html, Some("LU0690375182:EUR".to_string())).unwrap();
+        assert_eq!(parsed.top10_total_pct, Some(49.4));
+        assert_eq!(parsed.sectors.len(), 2);
+        assert_eq!(parsed.sectors[0].name, "Technology");
+        assert_eq!(parsed.sectors[0].weight_pct, 32.24);
+        // Americas & Greater Asia dropped (sub-regions present), Greater Europe kept (no sub-region)
+        assert_eq!(parsed.markets.len(), 3);
+        assert!(parsed.markets.iter().any(|m| m.name == "United States"));
+        assert!(parsed.markets.iter().any(|m| m.name == "Developed Asia"));
+        assert!(parsed.markets.iter().any(|m| m.name == "Greater Europe"));
+        assert!(!parsed.markets.iter().any(|m| m.name == "Americas"));
+        assert_eq!(parsed.top_holdings.len(), 2);
+        assert_eq!(parsed.top_holdings[0].name, "Waters Corp");
+        assert_eq!(parsed.top_holdings[0].weight_pct, 6.47);
     }
 }

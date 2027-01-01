@@ -6,6 +6,7 @@ import {
   type PortfolioConfigV1,
   type PortfolioConfigV2,
   type PortfolioEntry,
+  type PortfolioWeightShare,
   type TimeRange,
 } from "./schema.ts";
 
@@ -85,6 +86,7 @@ export interface PortfolioSummaryAnalytics {
   totalGainPct: number | null;
   missingAssetIds: string[];
   hiddenCount: number;
+  portfolioBreakdown?: PortfolioWeightShare[];
   chartPoints: PortfolioChartPoint[];
   funds: FundAnalytics[];
 }
@@ -235,6 +237,9 @@ export function resolveRangeStartIndex(alignedDates: readonly string[], range: T
     case "3A":
       targetDateStr = formatUtcDate(subtractMonthsUTC(lastDate, 36));
       break;
+    case "5A":
+      targetDateStr = formatUtcDate(subtractMonthsUTC(lastDate, 60));
+      break;
   }
 
   let anchorIdx = 0;
@@ -262,9 +267,11 @@ export function computePortfolioAnalytics(
   range: TimeRange,
   portfolioId?: string,
 ): PortfolioSummaryAnalytics {
-  const entry: PortfolioEntry = isPortfolioEntry(configOrEntry)
-    ? configOrEntry
-    : resolveEffectivePortfolio(migrateConfigToV2(configOrEntry), portfolioId).entry;
+  const effective = isPortfolioEntry(configOrEntry)
+    ? undefined
+    : resolveEffectivePortfolio(migrateConfigToV2(configOrEntry), portfolioId, seriesMap);
+  const entry: PortfolioEntry = effective ? effective.entry : (configOrEntry as PortfolioEntry);
+  const portfolioBreakdown = effective?.portfolioBreakdown;
 
   const nonZeroHoldings = entry.funds.filter((h) => h.targetWeight > 0 || h.shares > 0);
   const activePool = nonZeroHoldings.length > 0 ? nonZeroHoldings : entry.funds;
@@ -326,6 +333,7 @@ export function computePortfolioAnalytics(
   }
 
   const hasRealPositions = availableHoldings.some((h) => h.shares > 0);
+  const allHaveShares = availableHoldings.length > 0 && availableHoldings.every((h) => h.shares > 0);
   const eurSeries: number[] = hasRealPositions ? new Array(n).fill(0) : [];
   if (hasRealPositions) {
     for (let t = 0; t < n; t++) {
@@ -352,7 +360,7 @@ export function computePortfolioAnalytics(
       : null;
 
   const effectiveDailyReturnPct =
-    hasRealPositions && prevEurValue !== null && prevEurValue > 0 && dailyDeltaEur !== null
+    allHaveShares && prevEurValue !== null && prevEurValue > 0 && dailyDeltaEur !== null
       ? (dailyDeltaEur / prevEurValue) * 100
       : modelDailyReturnPct;
 
@@ -408,7 +416,7 @@ export function computePortfolioAnalytics(
         : null;
     const weightDriftPct = realWeight !== null ? (realWeight - weights[i]!) * 100 : null;
 
-    const terWeight = hasRealPositions && realWeight !== null ? realWeight : weights[i]!;
+    const terWeight = allHaveShares && realWeight !== null ? realWeight : weights[i]!;
     if (ocf !== null && Number.isFinite(ocf) && ocf >= 0) {
       ocfWeightSum += terWeight * ocf;
       ocfKnownWeight += terWeight;
@@ -432,7 +440,7 @@ export function computePortfolioAnalytics(
       fullName: holding.name || def?.fullName || holding.symbol,
       category: holding.category || def?.category || "Activo",
       currency: series.nativeCurrency ?? holding.currency ?? "EUR",
-      hasFactsheet: Boolean(def),
+      hasFactsheet: true,
       targetWeight: weights[i]!,
       realWeight,
       weightDriftPct,
@@ -478,6 +486,7 @@ export function computePortfolioAnalytics(
     totalGainPct,
     missingAssetIds,
     hiddenCount,
+    ...(portfolioBreakdown ? { portfolioBreakdown } : {}),
     chartPoints,
     funds,
   };

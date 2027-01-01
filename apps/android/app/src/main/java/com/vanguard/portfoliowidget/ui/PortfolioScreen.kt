@@ -33,9 +33,11 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -53,11 +55,22 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.vanguard.portfoliowidget.domain.ALL_PORTFOLIOS_ID
+import com.vanguard.portfoliowidget.domain.AssetHoldingConfig
+import com.vanguard.portfoliowidget.domain.CustomFactsheetOverride
+import com.vanguard.portfoliowidget.domain.ExternalHoldingsData
+import com.vanguard.portfoliowidget.domain.FactsheetAnalytics
 import com.vanguard.portfoliowidget.domain.Formatters
 import com.vanguard.portfoliowidget.domain.FundAnalytics
+import com.vanguard.portfoliowidget.domain.FundCatalog
 import com.vanguard.portfoliowidget.domain.FundSparklinePoint
 import com.vanguard.portfoliowidget.domain.PortfolioAnalytics
 import com.vanguard.portfoliowidget.domain.TIME_RANGES
+import kotlinx.coroutines.launch
+
+private sealed interface FactsheetTarget {
+    data object Portfolio : FactsheetTarget
+    data class Fund(val holdingId: String) : FactsheetTarget
+}
 
 @Composable
 fun PortfolioScreen(
@@ -69,16 +82,63 @@ fun PortfolioScreen(
     onOpenSettings: () -> Unit,
     onSelectFund: (String) -> Unit,
     onClearFund: () -> Unit,
+    onFetchAssetHoldings: suspend (String, String, String?, String?, Boolean) -> ExternalHoldingsData,
+    onSaveCustomFactsheet: (String, CustomFactsheetOverride?) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     var menuExpanded by remember { mutableStateOf(false) }
     var scrub by remember(state.activeRange, state.selectedAssetId) { mutableStateOf<ScrubState?>(null) }
-    var factsheetIsin by remember { mutableStateOf<String?>(null) }
+    var factsheetTarget by remember { mutableStateOf<FactsheetTarget?>(null) }
+    var externalHoldings by remember { mutableStateOf<Map<String, ExternalHoldingsData>>(emptyMap()) }
+    var loadingHoldings by remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
 
-    val eff = PortfolioAnalytics.resolveEffectivePortfolio(state.config)
+    val eff = PortfolioAnalytics.resolveEffectivePortfolio(state.config, seriesMap = state.seriesMap)
     val analytics = state.analytics
     val selectedFund = analytics?.funds?.firstOrNull { it.id == state.selectedAssetId }
     val showEur = state.displayMode == "eur" && analytics?.hasRealPositions == true
+
+    suspend fun loadHoldingsFor(targets: List<AssetHoldingConfig>, forceRefresh: Boolean) {
+        val needed = targets.filter { h ->
+            val hasCatalog = FundCatalog.getByIsin(h.isin) != null
+            if (hasCatalog) return@filter false
+            if (forceRefresh) return@filter true
+            val hasCustom = h.customFactsheet?.let {
+                it.topHoldings.isNotEmpty() || it.sectors.isNotEmpty() || it.markets.isNotEmpty()
+            } == true
+            if (hasCustom) return@filter false
+            !externalHoldings.containsKey(h.id) && !externalHoldings.containsKey(h.symbol)
+        }
+        if (needed.isEmpty()) return
+        loadingHoldings = true
+        try {
+            val updates = mutableMapOf<String, ExternalHoldingsData>()
+            for (h in needed) {
+                val res = runCatching {
+                    onFetchAssetHoldings(h.symbol, h.name, h.isin, h.ftSymbol, forceRefresh)
+                }.getOrNull()
+                if (res != null) {
+                    updates[h.id] = res
+                    updates[h.symbol] = res
+                }
+            }
+            if (updates.isNotEmpty()) {
+                externalHoldings = externalHoldings + updates
+            }
+        } finally {
+            loadingHoldings = false
+        }
+    }
+
+    LaunchedEffect(factsheetTarget, eff.id) {
+        when (val t = factsheetTarget) {
+            is FactsheetTarget.Portfolio -> loadHoldingsFor(eff.entry.funds, forceRefresh = false)
+            is FactsheetTarget.Fund -> eff.entry.funds.firstOrNull { it.id == t.holdingId }?.let {
+                loadHoldingsFor(listOf(it), forceRefresh = false)
+            }
+            null -> {}
+        }
+    }
 
     val chartPoints = remember(analytics, selectedFund) {
         when {
@@ -160,8 +220,9 @@ fun PortfolioScreen(
                     ) {
                         Text(
                             text = eff.name,
+                            modifier = Modifier.weight(1f, fill = false),
                             color = OledColors.TextPrimary,
-                            fontSize = 19.sp,
+                            fontSize = 18.sp,
                             fontWeight = FontWeight.Bold,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
@@ -175,12 +236,32 @@ fun PortfolioScreen(
                             )
                         }
                         if (analytics?.weightedOcf != null) {
-                            Spacer(Modifier.width(8.dp))
+                            Spacer(Modifier.width(6.dp))
                             Text(
                                 text = "TER ${if (analytics.weightedOcfPartial) "~" else ""}${Formatters.formatWeightES(analytics.weightedOcf, 2)}",
                                 color = OledColors.TextSecondary,
-                                fontSize = 11.sp,
+                                fontSize = 10.5.sp,
+                                maxLines = 1,
                             )
+                        }
+                        if (analytics != null) {
+                            Spacer(Modifier.width(6.dp))
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .background(Color(0x1CFFFFFF))
+                                    .border(0.5.dp, Color(0x28FFFFFF), RoundedCornerShape(999.dp))
+                                    .clickable { factsheetTarget = FactsheetTarget.Portfolio }
+                                    .padding(horizontal = 8.dp, vertical = 2.dp),
+                            ) {
+                                Text(
+                                    text = "Ficha",
+                                    color = OledColors.TextPrimary,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                )
+                            }
                         }
                     }
 
@@ -348,6 +429,18 @@ fun PortfolioScreen(
             }
         }
 
+        if (selectedFund == null && eff.isConsolidated && analytics.portfolioBreakdown.size > 1) {
+            Spacer(Modifier.height(4.dp))
+            Text(
+                text = analytics.portfolioBreakdown.joinToString(" · ") {
+                    "${it.name} ${Formatters.formatWeightES(it.weightRatio, 1)}"
+                },
+                style = tabularStyle(TextStyle(fontSize = 10.5.sp, color = OledColors.TextTertiary)),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+
         Spacer(Modifier.height(10.dp))
 
         // Interactive Google Finance drag chart
@@ -359,7 +452,7 @@ fun PortfolioScreen(
 
         Spacer(Modifier.height(8.dp))
 
-        // Range pills
+        // Range pills (7 options: 1S · 1M · 3M · YTD · 1A · 3A · 5A)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -384,9 +477,10 @@ fun PortfolioScreen(
                 ) {
                     Text(
                         text = r,
-                        fontSize = 11.5.sp,
+                        fontSize = 10.5.sp,
                         fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
                         color = if (selected) OledColors.TextPrimary else OledColors.TextSecondary,
+                        maxLines = 1,
                     )
                 }
             }
@@ -422,16 +516,16 @@ fun PortfolioScreen(
                     style = tabularStyle(TextStyle(fontSize = 11.sp, color = OledColors.TextSecondary)),
                     maxLines = 2,
                 )
-                if (selectedFund.hasFactsheet && selectedFund.isin != null) {
-                    Spacer(Modifier.width(8.dp))
-                    Text(
-                        text = "Ficha ›",
-                        color = OledColors.Green,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        modifier = Modifier.clickable { factsheetIsin = selectedFund.isin },
-                    )
-                }
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    text = "Ficha ›",
+                    color = OledColors.Green,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.clickable {
+                        factsheetTarget = FactsheetTarget.Fund(selectedFund.id)
+                    },
+                )
             }
         }
 
@@ -474,8 +568,45 @@ fun PortfolioScreen(
         Spacer(Modifier.height(12.dp))
     }
 
-    factsheetIsin?.let { isin ->
-        FactsheetSheet(isin = isin, onDismiss = { factsheetIsin = null })
+    val activeTarget = factsheetTarget
+    if (activeTarget != null && state.seriesMap.isNotEmpty()) {
+        val targetHolding = (activeTarget as? FactsheetTarget.Fund)?.let { t ->
+            eff.entry.funds.firstOrNull { it.id == t.holdingId }
+        }
+        val view = when (activeTarget) {
+            is FactsheetTarget.Portfolio -> FactsheetAnalytics.buildPortfolioFactsheetView(
+                title = eff.name,
+                entry = eff.entry,
+                analytics = analytics,
+                seriesMap = state.seriesMap,
+                externalHoldingsById = externalHoldings,
+            )
+            is FactsheetTarget.Fund -> targetHolding?.let { h ->
+                FactsheetAnalytics.buildFundFactsheetView(
+                    holding = h,
+                    seriesMap = state.seriesMap,
+                    externalHoldings = externalHoldings[h.id] ?: externalHoldings[h.symbol],
+                )
+            }
+        }
+        if (view != null) {
+            FactsheetSheet(
+                view = view,
+                loadingHoldings = loadingHoldings,
+                initialCustom = targetHolding?.customFactsheet,
+                onRefreshHoldings = targetHolding?.let { h ->
+                    {
+                        scope.launch {
+                            loadHoldingsFor(listOf(h), forceRefresh = true)
+                        }
+                    }
+                },
+                onSaveCustomFactsheet = targetHolding?.let { h ->
+                    { override -> onSaveCustomFactsheet(h.id, override) }
+                },
+                onDismiss = { factsheetTarget = null },
+            )
+        }
     }
 }
 

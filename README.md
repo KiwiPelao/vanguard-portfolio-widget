@@ -2,8 +2,8 @@
 
 Widget minimalista estilo **Apple Stocks** sobre fondo negro puro OLED (`#000000`) para seguir tu cartera (o múltiples carteras) de fondos indexados **Vanguard**, ETFs o acciones en **EUR**.
 
-- **Escritorio Windows 11 (`v1.4.0`):** Tauri v2 + WebView2 + React 19 + TypeScript + Rust, con auto-actualizador oficial **Ed25519** (`latest.json`).
-- **Móvil Android (`v1.2.0`):** Kotlin + **Jetpack Glance `1.1.1`** (estado reactivo `PreferencesGlanceStateDefinition`, `SizeMode.Exact`, 4 formatos en el selector: `2×1`, `2×2`, `4×2` y `4×4`, redimensionables libremente con `LazyColumn` para mostrar todos los fondos) + Jetpack Compose Material 3 OLED + WorkManager, APK firmado en GitHub Releases **sin permiso `REQUEST_INSTALL_PACKAGES`**.
+- **Escritorio Windows 11 (`v1.5.0`):** Tauri v2 + WebView2 + React 19 + TypeScript + Rust, con auto-actualizador oficial **Ed25519** (`latest.json`).
+- **Móvil Android (`v1.3.0`):** Kotlin + **Jetpack Glance `1.1.1`** (estado reactivo `PreferencesGlanceStateDefinition`, `SizeMode.Exact`, 4 formatos en el selector: `2×1`, `2×2`, `4×2` y `4×4`, redimensionables libremente con `LazyColumn` para mostrar todos los fondos) + Jetpack Compose Material 3 OLED + WorkManager, APK firmado en GitHub Releases **sin permiso `REQUEST_INSTALL_PACKAGES`**.
 
 ## Cartera Modelo Inicial (5 Fondos Vanguard Institutional Plus EUR Acc)
 
@@ -15,16 +15,16 @@ Widget minimalista estilo **Apple Stocks** sobre fondo negro puro OLED (`#000000
 | **Small-Cap** | 10,0% | `IE00BFRTDD83` | 0,24% | `0P00011OE2.F` | `IE00BFRTDD83:EUR` |
 | **Japón** | 8,0% | `IE00BFPM9P35` | 0,12% | `0P00011HBN.F` | `IE00BFPM9P35:EUR` |
 
-## Novedades Clave (Edición Familia)
+## Novedades Clave (`v1.5.0` / `v1.3.0`)
 
-- **Multi-cartera (`portfolio.json` v2):** Crea y gestiona varias carteras, alterna con 1 clic desde la cabecera o consulta la vista consolidada **«Todas las carteras»** (con migración automática y sin pérdida desde `v1`).
-- **TER ponderado automático (`Σ w × TER`):** Autodetección oficial de gastos (OCF/TER) vía **Financial Times** para fondos y ETFs (acciones `0,00%`), campo editable `TER %` en Ajustes, backfill silencioso y ponderación por peso real si hay participaciones (`~` si falta algún fondo por informar).
-- **Orden automático por peso `%`:** Los activos se muestran ordenados de mayor a menor peso objetivo en Windows, app Android, widget de inicio y al guardar Ajustes.
-- **Buscador Yahoo Finance + FX→EUR:** Añade cualquier fondo, ETF o acción por ISIN, nombre o ticker. Los activos en `USD`, `GBP`/`GBp`, etc. se convierten automáticamente a EUR histórico (`{CCY}EUR=X` con alineación LOCF).
-- **Google Drive privado por usuario (`appDataFolder`):** Cada familiar inicia sesión con su propia cuenta de Google en un espacio oculto y aislado. Nadie ve los datos de los demás.
-- **Exportar / Importar JSON:** Copia local o transferencia directa entre Windows y Android sin necesidad de nube.
-- **Ocultado automático:** Los fondos con `0%` y `0` participaciones se ocultan en la vista principal y siguen editables en Ajustes.
-- **Widgets Android independientes (`2×1`, `2×2`, `4×2`, `4×4` + `LazyColumn`):** Estado reactivo real (`% ↔ €`, periodo `1M/YTD/1A/3A` y refresco sin congelarse tras el primer toque), 6 diseños adaptativos al redimensionar (incluidos formatos estrechos y cortos como `2×1` y `2×2`), fijación independiente por cartera o *Todas las carteras*, TER y lista completa de fondos con scroll nativo.
+- **Fichas enriquecidas (fondo y cartera compuesta):** Tabla `1A / 3A / 5A / 10A` con **Rentabilidad anualizada**, **Volatilidad**, **Sharpe** (`Rf = 2,0% €STR`) y **Beta** vs **MSCI World EUR (`EUNL.DE`/`IWDA.AS`)** calculadas sobre histórico real de **10 años**; gráfico anual divergente (verde hacia arriba, **rojo hacia abajo** para años negativos); Top 10, sectores y geografía desde catálogo Vanguard oficial, caché **Financial Times `/holdings`** o **edición/importación manual (`Nombre; %`)** sincronizada en `portfolio.json`.
+- **Botón `Ficha` de cartera ponderada:** Disponible en la cabecera junto a `TER`, agrega ponderaciones reales/objetivo y muestra el `%` de cobertura de holdings; `Ficha ›` activo para **todos** los fondos.
+- **Etiquetas editables:** Personaliza el **nombre corto** y la **categoría/subtítulo** de cada fondo en Ajustes → Posiciones (Windows y Android) sin que salte el orden mientras escribes.
+- **Temporalidad `5A` y rangos adaptativos en widget Android:** Apps con **`1S · 1M · 3M · YTD · 1A · 3A · 5A`**; widgets Android por ancho real: estrecho (`<215dp`) → `1S · 1M · 3M`, medio (`215–289dp`) → `1S · 1M · 3M · 1A`, ancho (`≥290dp`) → `1S · 1M · 3M · 1A · 3A`.
+- **Ventana flotante en Windows fija en overlays:** Las cabeceras de Ajustes y Ficha mantienen arrastre (`data-tauri-drag-region`) y `HWND_TOPMOST` reforzado en `WM_WINDOWPOSCHANGING`.
+- **«Todas las carteras» ponderado en €:** Ponderación en vivo por valor de mercado (`Σ participaciones × NAV`) con fallback a capital aportado o equiponderación, desglose compacto (`INDEXA XX% · BANKINTER YY%`) y corrección de rentabilidad diaria mixta.
+- **Multi-cartera (`portfolio.json` v2), TER ponderado, FX→EUR y Google Drive privado (`appDataFolder`):** Cada familiar gestiona sus propias carteras en un espacio aislado o por JSON local.
+- **Widgets Android independientes (`2×1`, `2×2`, `4×2`, `4×4` + `LazyColumn`):** Estado reactivo real (`% ↔ €`, periodo y refresco sin congelarse tras el primer toque), 6 diseños adaptativos al redimensionar y lista completa de fondos ordenada por peso `%`.
 
 ## Estructura del Monorepo
 

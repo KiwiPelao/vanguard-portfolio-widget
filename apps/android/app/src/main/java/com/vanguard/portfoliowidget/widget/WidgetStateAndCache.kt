@@ -43,6 +43,12 @@ fun resolveWidgetLayoutTier(widthDp: Float, heightDp: Float): WidgetLayoutTier =
 
 fun shouldShowSparklines(widthDp: Float): Boolean = widthDp >= 255f
 
+fun resolveWidgetRanges(widthDp: Float): List<String> = when {
+    widthDp < 215f -> listOf("1S", "1M", "3M")
+    widthDp < 290f -> listOf("1S", "1M", "3M", "1A")
+    else -> listOf("1S", "1M", "3M", "1A", "3A")
+}
+
 data class WidgetRenderSnapshot(
     val key: String,
     val effId: String,
@@ -100,9 +106,11 @@ object WidgetRenderCache {
 
             val cfg = cachedConfig ?: fallbackConfig
             val series = cachedSeries ?: fallbackSeries
-            val eff = PortfolioAnalytics.resolveEffectivePortfolio(cfg, portfolioId)
+            val eff = PortfolioAnalytics.resolveEffectivePortfolio(cfg, portfolioId, series)
             val analytics = if (series.isNotEmpty()) {
-                runCatching { PortfolioAnalytics.computeForEntry(series, eff.entry, range) }.getOrNull()
+                runCatching {
+                    PortfolioAnalytics.computeForEntry(series, eff.entry, range, eff.portfolioBreakdown)
+                }.getOrNull()
             } else {
                 null
             }

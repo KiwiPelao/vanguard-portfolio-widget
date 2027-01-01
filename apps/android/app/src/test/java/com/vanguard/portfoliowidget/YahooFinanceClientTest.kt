@@ -83,4 +83,37 @@ class YahooFinanceClientTest {
         assertEquals("LU0690375182", YahooFinanceClient.extractIsinFromFtSymbol("LU0690375182:EUR"))
         assertEquals(null, YahooFinanceClient.extractIsinFromFtSymbol("VWCE:GER:EUR"))
     }
+
+    @Test
+    fun parsesFtHoldingsAndFiltersGeoRollups() {
+        val html = """
+            <h2>Weightings</h2>
+            <table>
+              <tr><td>Technology</td><td>32.5%</td></tr>
+              <tr><td>Healthcare</td><td>18.2%</td></tr>
+            </table>
+            <table>
+              <tr><td>Americas</td><td>72.0%</td></tr>
+              <tr><td>United States</td><td>70.0%</td></tr>
+              <tr><td>Greater Europe</td><td>16.86%</td></tr>
+            </table>
+            <h2>Top 10 holdings</h2>
+            <table>
+              <tr><td>--</td><td>49.40%</td><td>per cent of portfolio</td></tr>
+            </table>
+            <table>
+              <tr><td>Microsoft Corp MSFT:NSQ</td><td>+15.20%</td><td>9.50%</td></tr>
+              <tr><td>Novo Nordisk A/S NOVO B:CPH</td><td>-5.44%</td><td>6.20%</td></tr>
+            </table>
+        """.trimIndent()
+        val parsed = YahooFinanceClient.parseFtHoldingsHtml(html)!!
+        assertEquals(49.4, parsed.top10TotalPct ?: 0.0, 0.01)
+        assertEquals(2, parsed.sectors.size)
+        assertEquals("Technology", parsed.sectors[0].name)
+        assertEquals(listOf("United States", "Greater Europe"), parsed.markets.map { it.name })
+        assertEquals("Microsoft Corp", parsed.topHoldings[0].name)
+        assertEquals(9.5, parsed.topHoldings[0].weightPct, 0.01)
+        assertEquals("Novo Nordisk A/S", parsed.topHoldings[1].name)
+        assertEquals(6.2, parsed.topHoldings[1].weightPct, 0.01)
+    }
 }

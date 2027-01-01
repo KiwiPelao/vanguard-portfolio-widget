@@ -3,6 +3,7 @@ package com.vanguard.portfoliowidget
 import com.vanguard.portfoliowidget.widget.WidgetLayoutTier
 import com.vanguard.portfoliowidget.widget.WidgetRenderCache
 import com.vanguard.portfoliowidget.widget.resolveWidgetLayoutTier
+import com.vanguard.portfoliowidget.widget.resolveWidgetRanges
 import com.vanguard.portfoliowidget.widget.shouldShowSparklines
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -35,6 +36,16 @@ class WidgetLayoutAndCacheTest {
         assertFalse(shouldShowSparklines(240f))
         assertTrue(shouldShowSparklines(255f))
         assertTrue(shouldShowSparklines(320f))
+    }
+
+    @Test
+    fun resolvesWidgetTimeRangesByWidthDp() {
+        assertEquals(listOf("1S", "1M", "3M"), resolveWidgetRanges(150f))
+        assertEquals(listOf("1S", "1M", "3M"), resolveWidgetRanges(214f))
+        assertEquals(listOf("1S", "1M", "3M", "1A"), resolveWidgetRanges(215f))
+        assertEquals(listOf("1S", "1M", "3M", "1A"), resolveWidgetRanges(289f))
+        assertEquals(listOf("1S", "1M", "3M", "1A", "3A"), resolveWidgetRanges(290f))
+        assertEquals(listOf("1S", "1M", "3M", "1A", "3A"), resolveWidgetRanges(360f))
     }
 
     @Test

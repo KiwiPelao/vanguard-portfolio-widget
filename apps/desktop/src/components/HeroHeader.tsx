@@ -51,6 +51,7 @@ const RANGE_LABELS: Record<TimeRange, string> = {
   YTD: "en el año",
   "1A": "1 año",
   "3A": "3 años",
+  "5A": "5 años",
 };
 
 export function HeroHeader({

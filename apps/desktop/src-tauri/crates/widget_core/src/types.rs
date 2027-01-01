@@ -4,7 +4,9 @@ use std::collections::BTreeMap;
 pub const PORTFOLIO_FILENAME: &str = "portfolio.json";
 pub const DEFAULT_PORTFOLIO_ID: &str = "vanguard-default";
 pub const ALL_PORTFOLIOS_ID: &str = "__ALL__";
+pub const BENCHMARK_SERIES_KEY: &str = "__BENCH_MSCI_WORLD__";
 pub const CACHE_TTL_SECONDS: i64 = 4 * 60 * 60; // 4 hours
+pub const HOLDINGS_CACHE_TTL_SECONDS: i64 = 7 * 24 * 60 * 60; // 7 days
 
 #[derive(Debug, Clone)]
 pub struct FundSymbolSpec {
@@ -215,6 +217,62 @@ pub struct PortfolioConfigV1 {
     pub funds: Vec<FundHoldingConfig>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct NameWeight {
+    pub name: String,
+    pub weight_pct: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomFactsheetOverride {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub as_of_date: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top10_total_pct: Option<f64>,
+    #[serde(default)]
+    pub top_holdings: Vec<NameWeight>,
+    #[serde(default)]
+    pub sectors: Vec<NameWeight>,
+    #[serde(default)]
+    pub markets: Vec<NameWeight>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pe: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dividend_yield: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sri: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct AssetHoldingsData {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ft_symbol: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub as_of_date: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fetched_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top10_total_pct: Option<f64>,
+    #[serde(default)]
+    pub top_holdings: Vec<NameWeight>,
+    #[serde(default)]
+    pub sectors: Vec<NameWeight>,
+    #[serde(default)]
+    pub markets: Vec<NameWeight>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct HoldingsCacheFile {
+    #[serde(default)]
+    pub entries: BTreeMap<String, AssetHoldingsData>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AssetHoldingConfig {
@@ -233,6 +291,8 @@ pub struct AssetHoldingConfig {
     pub ocf: Option<f64>,
     pub target_weight: f64,
     pub shares: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_factsheet: Option<CustomFactsheetOverride>,
 }
 
 fn default_eur() -> String {
@@ -288,6 +348,7 @@ impl Default for PortfolioConfigV2 {
                         ocf: Some(f.ocf),
                         target_weight: f.default_weight,
                         shares: 0.0,
+                        custom_factsheet: None,
                     })
                     .collect(),
             }],
@@ -369,6 +430,7 @@ pub fn parse_or_migrate_config(raw: &str) -> Result<(PortfolioConfigV2, bool), W
                         ocf: Some(def.ocf),
                         target_weight: h.target_weight,
                         shares: h.shares,
+                        custom_factsheet: None,
                     }
                 } else {
                     AssetHoldingConfig {
@@ -383,6 +445,7 @@ pub fn parse_or_migrate_config(raw: &str) -> Result<(PortfolioConfigV2, bool), W
                         ocf: None,
                         target_weight: h.target_weight,
                         shares: h.shares,
+                        custom_factsheet: None,
                     }
                 }
             })

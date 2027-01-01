@@ -64,11 +64,9 @@ export function FundMetricsBar({
           </>
         )}
       </div>
-      {fund.hasFactsheet && (
-        <button type="button" className="factsheet-trigger" onClick={onOpenFactsheet}>
-          Ficha ›
-        </button>
-      )}
+      <button type="button" className="factsheet-trigger" onClick={onOpenFactsheet}>
+        Ficha ›
+      </button>
     </div>
   );
 }

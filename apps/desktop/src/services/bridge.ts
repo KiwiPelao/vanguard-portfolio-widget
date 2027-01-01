@@ -1,9 +1,11 @@
 import {
+  BENCHMARK_SERIES_KEY,
   FUND_CATALOG,
   cloneDefaultConfigV2,
   getFundByIsin,
   migrateConfigToV2,
   validatePortfolioConfigV2,
+  type ExternalHoldingsData,
   type NavSeriesMap,
   type PortfolioConfigV2,
   type WindowMode,
@@ -84,6 +86,13 @@ export interface PlatformBridge {
     isin?: string | null,
     instrumentType?: string,
   ): Promise<AssetTerLookup>;
+  fetchAssetHoldings(
+    symbol: string,
+    name?: string,
+    isin?: string | null,
+    ftSymbol?: string | null,
+    forceRefresh?: boolean,
+  ): Promise<ExternalHoldingsData>;
   loadConfig(): Promise<PortfolioConfigV2>;
   saveConfig(config: PortfolioConfigV2): Promise<PortfolioConfigV2>;
   exportConfigFile(config: PortfolioConfigV2): Promise<string>;
@@ -149,7 +158,7 @@ function fxBaseCurrency(nativeCurrency: string): { fxCcy: string; scale: number 
 async function fetchYahooSeriesViaProxy(
   id: string,
   symbol: string,
-  range = "5y",
+  range = "10y",
 ): Promise<{
   id: string;
   symbol: string;
@@ -331,6 +340,186 @@ async function lookupAssetTerViaProxy(
   return { ocf: null, isin: cleanIsin, ftSymbol: null };
 }
 
+function parsePctCell(raw: string): number | null {
+  const t = raw.trim();
+  if (t.startsWith("+") || t.startsWith("-")) return null;
+  const m = t.match(/([0-9]+(?:\.[0-9]+)?)\s*%/);
+  if (!m?.[1]) return null;
+  const v = Number.parseFloat(m[1]);
+  return Number.isFinite(v) && v >= 0 && v <= 100 ? Number(v.toFixed(2)) : null;
+}
+
+function parseFtHoldingsHtml(html: string, ftSymbol: string | null): ExternalHoldingsData | null {
+  if (typeof DOMParser === "undefined") return null;
+  const doc = new DOMParser().parseFromString(html, "text/html");
+  const lower = html.toLowerCase();
+  const hasWeightings = lower.includes("weightings");
+  const hasTop10 = lower.includes("top 10 holdings");
+  if (!hasWeightings && !hasTop10) return null;
+
+  const sectors: Array<{ name: string; weightPct: number }> = [];
+  const rawMarkets: Array<{ name: string; weightPct: number }> = [];
+  const topHoldings: Array<{ name: string; weightPct: number }> = [];
+  let top10TotalPct: number | null = null;
+
+  const headings = Array.from(doc.querySelectorAll("h2,h3,h4"));
+  const getTablesBetween = (startLabel: string, endLabel?: string): HTMLTableElement[] => {
+    const startH = headings.find((h) => h.textContent?.toLowerCase().includes(startLabel));
+    if (!startH) return [];
+    const endH = endLabel
+      ? headings.find((h) => h.textContent?.toLowerCase().includes(endLabel))
+      : undefined;
+    const allTables = Array.from(doc.querySelectorAll("table"));
+    return allTables.filter((t) => {
+      const afterStart = Boolean(
+        startH.compareDocumentPosition(t) & Node.DOCUMENT_POSITION_FOLLOWING,
+      );
+      if (!afterStart) return false;
+      if (!endH) return true;
+      return Boolean(t.compareDocumentPosition(endH) & Node.DOCUMENT_POSITION_FOLLOWING);
+    });
+  };
+
+  const wTables = getTablesBetween("weightings", "top 10 holdings");
+  if (wTables[0]) {
+    for (const tr of Array.from(wTables[0].querySelectorAll("tr"))) {
+      const cells = Array.from(tr.querySelectorAll("th,td")).map((c) => c.textContent?.trim() ?? "");
+      if (cells.length >= 2 && cells[0]) {
+        const pct = parsePctCell(cells[1]!);
+        if (pct !== null && pct > 0) sectors.push({ name: cells[0], weightPct: pct });
+      }
+    }
+  }
+  if (wTables[1]) {
+    for (const tr of Array.from(wTables[1].querySelectorAll("tr"))) {
+      const cells = Array.from(tr.querySelectorAll("th,td")).map((c) => c.textContent?.trim() ?? "");
+      if (cells.length >= 2 && cells[0]) {
+        const pct = parsePctCell(cells[1]!);
+        if (pct !== null && pct > 0) rawMarkets.push({ name: cells[0], weightPct: pct });
+      }
+    }
+  }
+
+  const hasAny = (names: string[]) =>
+    rawMarkets.some((m) => names.some((n) => m.name.toLowerCase() === n.toLowerCase()));
+  const dropAmericas = hasAny(["United States", "Canada", "Latin America"]);
+  const dropAsia = hasAny(["Developed Asia", "Emerging Asia", "Japan", "Australasia"]);
+  const dropEurope = hasAny(["Eurozone", "United Kingdom", "Europe - ex Euro", "Europe - Emerging"]);
+  const markets = rawMarkets.filter((m) => {
+    const low = m.name.toLowerCase();
+    if (dropAmericas && low === "americas") return false;
+    if (dropAsia && low === "greater asia") return false;
+    if (dropEurope && low === "greater europe") return false;
+    return true;
+  });
+
+  const tTables = getTablesBetween("top 10 holdings");
+  for (const tbl of tTables.slice(0, 3)) {
+    const rows = Array.from(tbl.querySelectorAll("tr")).map((tr) =>
+      Array.from(tr.querySelectorAll("th,td")).map((c) =>
+        (c.textContent ?? "").replace(/\s+/g, " ").trim(),
+      ),
+    );
+    if (
+      top10TotalPct === null &&
+      rows.some((r) => r.some((c) => c.toLowerCase().includes("per cent of portfolio")))
+    ) {
+      for (const r of rows) {
+        if (r.length >= 2 && r[0]?.includes("--")) {
+          top10TotalPct = parsePctCell(r[1]!);
+        }
+      }
+      continue;
+    }
+    if (topHoldings.length === 0) {
+      for (const r of rows) {
+        const pct = r.length >= 3 ? parsePctCell(r[2]!) : r.length === 2 ? parsePctCell(r[1]!) : null;
+        if (pct !== null && pct > 0 && r[0] && !r[0].toLowerCase().includes("category")) {
+          const clean = r[0].replace(/\s+[A-Z0-9.]{1,8}:[A-Z]{2,5}$/i, "").trim();
+          topHoldings.push({ name: clean, weightPct: pct });
+        }
+      }
+    }
+  }
+
+  if (topHoldings.length === 0 && sectors.length === 0 && markets.length === 0) return null;
+  const trimmedTop = topHoldings.slice(0, 10);
+  if (top10TotalPct === null && trimmedTop.length > 0) {
+    top10TotalPct = Number(trimmedTop.reduce((a, h) => a + h.weightPct, 0).toFixed(1));
+  }
+  return { ftSymbol, top10TotalPct, topHoldings: trimmedTop, sectors, markets };
+}
+
+async function fetchAssetHoldingsViaProxy(
+  symbol: string,
+  name = "",
+  isinHint?: string | null,
+  ftSymbolHint?: string | null,
+): Promise<ExternalHoldingsData> {
+  const empty: ExternalHoldingsData = { top10TotalPct: null, topHoldings: [], sectors: [], markets: [] };
+  if (!canUseLocalProxy()) return empty;
+
+  const tryPath = async (pathAndQuery: string, ftSym: string | null) => {
+    try {
+      const r = await fetch(`/api/ft${pathAndQuery}`);
+      if (!r.ok) return null;
+      return parseFtHoldingsHtml(await r.text(), ftSym);
+    } catch {
+      return null;
+    }
+  };
+
+  const cleanFt = ftSymbolHint?.trim() || null;
+  const cleanIsin = isinHint?.trim().toUpperCase() || null;
+  if (cleanFt) {
+    const enc = encodeURIComponent(cleanFt);
+    const a = await tryPath(`/data/funds/tearsheet/holdings?s=${enc}`, cleanFt);
+    if (a) return a;
+    const b = await tryPath(`/data/etfs/tearsheet/holdings?s=${enc}`, cleanFt);
+    if (b) return b;
+  }
+  if (cleanIsin) {
+    for (const sfx of ["EUR", "USD"]) {
+      const sym = `${cleanIsin}:${sfx}`;
+      const hit = await tryPath(`/data/funds/tearsheet/holdings?s=${encodeURIComponent(sym)}`, sym);
+      if (hit) return hit;
+    }
+  }
+
+  const queries = Array.from(
+    new Set(
+      [
+        cleanIsin,
+        symbol.split(".")[0]?.trim(),
+        name.trim().split(/\s+/).slice(0, 5).join(" "),
+      ].filter((q): q is string => Boolean(q && q.length >= 2)),
+    ),
+  );
+  for (const q of queries) {
+    try {
+      const r = await fetch(`/api/ft/data/searchapi/searchsecurities?query=${encodeURIComponent(q)}`);
+      if (!r.ok) continue;
+      const json = (await r.json()) as { data?: { security?: Array<{ symbol?: string; url?: string }> } };
+      const cands = (json.data?.security ?? [])
+        .filter((s) => s.url && (s.url.includes("/funds/tearsheet/") || s.url.includes("/etfs/tearsheet/")))
+        .map((s) => ({
+          ftSym: (s.symbol ?? "").trim(),
+          path: s.url!.replace(/^~/, "").replace("/tearsheet/summary?", "/tearsheet/holdings?"),
+          rank: (s.symbol ?? "").endsWith(":EUR") ? 0 : (s.symbol ?? "").endsWith(":USD") ? 1 : 2,
+        }))
+        .sort((a, b) => a.rank - b.rank)
+        .slice(0, 3);
+      for (const c of cands) {
+        const hit = await tryPath(`/data${c.path}`, c.ftSym || null);
+        if (hit) return hit;
+      }
+    } catch {
+      // continue
+    }
+  }
+  return empty;
+}
+
 function createTauriBridge(): PlatformBridge {
   let pendingUpdate: import("@tauri-apps/plugin-updater").Update | null = null;
 
@@ -360,6 +549,15 @@ function createTauriBridge(): PlatformBridge {
         name: name ?? null,
         isin: isin ?? null,
         instrumentType: instrumentType ?? null,
+      });
+    },
+    async fetchAssetHoldings(symbol, name, isin, ftSymbol, forceRefresh = false) {
+      return tauriInvoke<ExternalHoldingsData>("fetch_asset_holdings", {
+        symbol,
+        name: name ?? null,
+        isin: isin ?? null,
+        ftSymbol: ftSymbol ?? null,
+        forceRefresh,
       });
     },
     async loadConfig() {
@@ -594,6 +792,23 @@ function createBrowserBridge(): PlatformBridge {
             points: pts,
           };
         }
+
+        for (const benchSym of ["EUNL.DE", "IWDA.AS"]) {
+          try {
+            const bench = await fetchYahooSeriesViaProxy(BENCHMARK_SERIES_KEY, benchSym, "10y");
+            series[BENCHMARK_SERIES_KEY] = {
+              isin: BENCHMARK_SERIES_KEY,
+              source: "yahoo",
+              symbol: bench.symbol,
+              nativeCurrency: bench.currency,
+              points: bench.points,
+            };
+            break;
+          } catch {
+            // try fallback benchmark
+          }
+        }
+
         return {
           series,
           fetchedAt: new Date().toISOString(),
@@ -683,6 +898,9 @@ function createBrowserBridge(): PlatformBridge {
     },
     async lookupAssetTer(symbol, name, isin, instrumentType) {
       return lookupAssetTerViaProxy(symbol, name, isin, instrumentType);
+    },
+    async fetchAssetHoldings(symbol, name, isin, ftSymbol) {
+      return fetchAssetHoldingsViaProxy(symbol, name, isin, ftSymbol);
     },
     async loadConfig() {
       try {

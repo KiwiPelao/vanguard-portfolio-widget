@@ -59,6 +59,7 @@ data class PortfolioSummaryAnalytics(
     val totalGainPct: Double?,
     val missingAssetIds: List<String>,
     val hiddenCount: Int,
+    val portfolioBreakdown: List<PortfolioWeightShare> = emptyList(),
     val chartPoints: List<PortfolioChartPoint>,
     val funds: List<FundAnalytics>,
 )
@@ -110,17 +111,48 @@ object PortfolioAnalytics {
     fun resolveEffectivePortfolio(
         config: PortfolioConfigV2,
         targetId: String? = null,
+        seriesMap: Map<String, FundNavSeries>? = null,
     ): EffectivePortfolio {
         val id = targetId ?: config.activePortfolioId
         if (id == ALL_PORTFOLIOS_ID && config.portfolios.size > 1) {
-            val totalContributed = config.portfolios.sumOf { it.contributions.totalContributedEur }
-            val portfolioWeights = config.portfolios.map { p ->
-                if (totalContributed > 0.0) {
-                    p.contributions.totalContributedEur / totalContributed
+            val totalContributed = config.portfolios.sumOf { it.contributions.totalContributedEur.coerceAtLeast(0.0) }
+
+            val liveValues = config.portfolios.map { p ->
+                if (seriesMap == null || seriesMap.isEmpty()) return@map null
+                var sum = 0.0
+                var hasAny = false
+                for (h in p.funds) {
+                    if (h.shares > 0.0) {
+                        val lastNav = findSeriesForHolding(seriesMap, h)?.points?.lastOrNull()?.nav
+                        if (lastNav != null && lastNav.isFinite() && lastNav > 0.0) {
+                            sum += h.shares * lastNav
+                            hasAny = true
+                        }
+                    }
+                }
+                if (hasAny && sum > 0.0) sum else null
+            }
+
+            val rawBases = config.portfolios.mapIndexed { idx, p ->
+                liveValues[idx] ?: p.contributions.totalContributedEur.coerceAtLeast(0.0)
+            }
+            val totalBasis = rawBases.sum()
+            val portfolioWeights = config.portfolios.mapIndexed { idx, _ ->
+                if (totalBasis > 0.0) {
+                    rawBases[idx] / totalBasis
                 } else {
                     1.0 / config.portfolios.size
                 }
             }
+            val breakdown = config.portfolios.mapIndexed { idx, p ->
+                PortfolioWeightShare(
+                    id = p.id,
+                    name = p.name,
+                    weightRatio = portfolioWeights[idx],
+                    valueEur = liveValues[idx] ?: p.contributions.totalContributedEur.takeIf { it > 0.0 },
+                )
+            }
+
             val bySymbol = LinkedHashMap<String, AssetHoldingConfig>()
             config.portfolios.forEachIndexed { pIdx, portfolio ->
                 val pw = portfolioWeights[pIdx]
@@ -134,6 +166,7 @@ object PortfolioAnalytics {
                             targetWeight = existing.targetWeight + scaledW,
                             shares = roundDecimals(existing.shares + holding.shares, 6),
                             ocf = existing.ocf ?: holding.ocf,
+                            customFactsheet = existing.customFactsheet ?: holding.customFactsheet,
                         )
                     } else {
                         bySymbol[key] = holding.copy(targetWeight = scaledW)
@@ -145,6 +178,7 @@ object PortfolioAnalytics {
                 name = "Todas las carteras",
                 isConsolidated = true,
                 portfolioCount = config.portfolios.size,
+                portfolioBreakdown = breakdown,
                 entry = PortfolioEntry(
                     id = ALL_PORTFOLIOS_ID,
                     name = "Todas las carteras",
@@ -163,6 +197,7 @@ object PortfolioAnalytics {
             name = found.name,
             isConsolidated = false,
             portfolioCount = config.portfolios.size,
+            portfolioBreakdown = emptyList(),
             entry = found,
         )
     }
@@ -237,6 +272,7 @@ object PortfolioAnalytics {
             "YTD" -> "${lastDate.year - 1}-12-31"
             "1A" -> lastDate.minusYears(1).toString()
             "3A" -> lastDate.minusYears(3).toString()
+            "5A" -> lastDate.minusYears(5).toString()
             else -> "${lastDate.year - 1}-12-31"
         }
 
@@ -257,14 +293,15 @@ object PortfolioAnalytics {
         range: String,
         portfolioId: String? = null,
     ): PortfolioSummaryAnalytics {
-        val eff = resolveEffectivePortfolio(config, portfolioId)
-        return computeForEntry(seriesMap, eff.entry, range)
+        val eff = resolveEffectivePortfolio(config, portfolioId, seriesMap)
+        return computeForEntry(seriesMap, eff.entry, range, eff.portfolioBreakdown)
     }
 
     fun computeForEntry(
         seriesMap: Map<String, FundNavSeries>,
         entry: PortfolioEntry,
         range: String,
+        portfolioBreakdown: List<PortfolioWeightShare> = emptyList(),
     ): PortfolioSummaryAnalytics {
         val nonZero = entry.funds.filter { it.targetWeight > 0.0 || it.shares > 0.0 }
         val activePool = nonZero.ifEmpty { entry.funds }
@@ -317,6 +354,7 @@ object PortfolioAnalytics {
         }
 
         val hasRealPositions = available.any { it.shares > 0.0 }
+        val allHaveShares = available.isNotEmpty() && available.all { it.shares > 0.0 }
         val eurSeries = if (hasRealPositions) {
             DoubleArray(n) { t ->
                 var sum = 0.0
@@ -333,7 +371,7 @@ object PortfolioAnalytics {
         val periodDeltaEur = if (totalValueEur != null && baseEur != null) totalValueEur - baseEur else null
         val dailyDeltaEur = if (totalValueEur != null && prevEur != null) totalValueEur - prevEur else null
 
-        val effectiveDailyPct = if (prevEur != null && prevEur > 0.0 && dailyDeltaEur != null) {
+        val effectiveDailyPct = if (allHaveShares && prevEur != null && prevEur > 0.0 && dailyDeltaEur != null) {
             (dailyDeltaEur / prevEur) * 100.0
         } else {
             modelDailyPct
@@ -374,7 +412,7 @@ object PortfolioAnalytics {
                 valEur / totalValueEur
             } else null
 
-            val terWeight = if (hasRealPositions && realWeight != null) realWeight else weights[i]
+            val terWeight = if (allHaveShares && realWeight != null) realWeight else weights[i]
             if (ocf != null && ocf.isFinite() && ocf >= 0.0) {
                 ocfWSum += terWeight * ocf
                 ocfKnownW += terWeight
@@ -396,7 +434,7 @@ object PortfolioAnalytics {
                 fullName = h.name.ifBlank { def?.fullName ?: h.symbol },
                 category = h.category.ifBlank { def?.category ?: "Activo" },
                 currency = s.nativeCurrency ?: h.currency,
-                hasFactsheet = def != null,
+                hasFactsheet = true,
                 targetWeight = weights[i],
                 realWeight = realWeight,
                 weightDriftPct = realWeight?.let { (it - weights[i]) * 100.0 },
@@ -437,6 +475,7 @@ object PortfolioAnalytics {
             totalGainPct = totalGainPct,
             missingAssetIds = missingIds,
             hiddenCount = hiddenCount,
+            portfolioBreakdown = portfolioBreakdown,
             chartPoints = chartPoints,
             funds = funds,
         )

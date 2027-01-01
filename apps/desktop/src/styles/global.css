@@ -345,7 +345,7 @@ body,
 .range-selector {
   margin: 6px 6px 8px 6px;
   display: grid;
-  grid-template-columns: repeat(6, 1fr);
+  grid-template-columns: repeat(7, 1fr);
   gap: 2px;
   background: rgba(255, 255, 255, 0.045);
   border-radius: 9px;
@@ -356,12 +356,13 @@ body,
   border: none;
   background: transparent;
   color: var(--text-secondary);
-  font-size: 11px;
+  font-size: 10.5px;
   font-weight: 600;
-  letter-spacing: 0.01em;
+  letter-spacing: 0.005em;
   padding: 4.5px 0;
   border-radius: 7px;
   cursor: pointer;
+  white-space: nowrap;
   transition: background-color 140ms ease, color 140ms ease;
 }
 
@@ -1486,4 +1487,294 @@ body,
 .oauth-collapse-toggle:hover {
   color: var(--text-primary);
 }
+
+/* v1.5.0 Header Ficha button & consolidated breakdown strip */
+.header-ficha-btn {
+  border: 0.5px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--text-primary);
+  font-size: 10px;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 999px;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: background-color 140ms ease, border-color 140ms ease;
+}
+
+.header-ficha-btn:hover {
+  background: rgba(255, 255, 255, 0.17);
+  border-color: rgba(255, 255, 255, 0.28);
+}
+
+.breakdown-strip {
+  margin: 0 18px 2px 18px;
+  font-size: 10px;
+  color: var(--text-tertiary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Draggable sheet headers keep floating window movable inside overlays */
+.sheet-header.drag-region {
+  cursor: grab;
+}
+
+.sheet-header.drag-region:active {
+  cursor: grabbing;
+}
+
+.sheet-header.drag-region button {
+  cursor: pointer;
+}
+
+.coverage-badge {
+  display: inline-flex;
+  align-items: center;
+  margin-left: 7px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 9.5px;
+  font-weight: 600;
+  color: var(--apple-amber);
+  background: rgba(255, 159, 10, 0.15);
+  vertical-align: middle;
+}
+
+/* 4x4 Risk & Return Table (1A · 3A · 5A · 10A) */
+.risk-table {
+  display: flex;
+  flex-direction: column;
+  background: rgba(255, 255, 255, 0.04);
+  border: 0.5px solid rgba(255, 255, 255, 0.08);
+  border-radius: 10px;
+  overflow: hidden;
+}
+
+.risk-row {
+  display: grid;
+  grid-template-columns: minmax(76px, 1.35fr) repeat(4, minmax(0, 1fr));
+  align-items: center;
+  padding: 5.5px 8px;
+  font-size: 10.5px;
+  border-top: 0.5px solid rgba(255, 255, 255, 0.055);
+}
+
+.risk-row.risk-head {
+  border-top: none;
+  background: rgba(255, 255, 255, 0.035);
+  font-size: 9.5px;
+  font-weight: 650;
+  color: var(--text-tertiary);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  padding: 5px 8px;
+}
+
+.risk-label {
+  color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.risk-cell {
+  text-align: right;
+  font-weight: 600;
+  color: var(--text-primary);
+  white-space: nowrap;
+}
+
+.risk-cell.pos {
+  color: var(--apple-green);
+}
+
+.risk-cell.neg {
+  color: var(--apple-red);
+}
+
+.risk-caption {
+  margin-top: 4px;
+  font-size: 9.5px;
+  color: var(--text-tertiary);
+}
+
+/* Diverging Annual Returns Chart (green upward, red downward from 0% baseline) */
+.annual-div-chart {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(22px, 1fr));
+  gap: 3px;
+  height: 112px;
+  padding: 4px 2px 2px 2px;
+}
+
+.annual-div-col {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  height: 100%;
+  min-width: 0;
+}
+
+.annual-div-half {
+  width: 100%;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  min-height: 0;
+}
+
+.annual-div-half.upper {
+  justify-content: flex-end;
+}
+
+.annual-div-half.lower {
+  justify-content: flex-start;
+}
+
+.annual-zero-line {
+  width: 100%;
+  height: 1px;
+  background: rgba(255, 255, 255, 0.22);
+  flex-shrink: 0;
+}
+
+.annual-div-bar {
+  width: 78%;
+  min-height: 2px;
+}
+
+.annual-div-bar.up {
+  background: var(--apple-green);
+  border-radius: 3px 3px 0 0;
+}
+
+.annual-div-bar.down {
+  background: var(--apple-red);
+  border-radius: 0 0 3px 3px;
+}
+
+.annual-val.pos {
+  color: var(--apple-green);
+}
+
+.annual-val.neg {
+  color: var(--apple-red);
+}
+
+.annual-div-col .annual-yr {
+  margin-top: 3px;
+  flex-shrink: 0;
+}
+
+/* Editable holding labels inside Settings */
+.holding-label-inputs {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.holding-inline-name {
+  width: 100%;
+  background: transparent;
+  border: 0.5px solid transparent;
+  border-radius: 5px;
+  padding: 2px 4px;
+  margin-left: -4px;
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: 11.5px;
+  font-weight: 600;
+  outline: none;
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+
+.holding-inline-name:hover {
+  background: rgba(255, 255, 255, 0.045);
+}
+
+.holding-inline-name:focus {
+  background: rgba(255, 255, 255, 0.07);
+  border-color: rgba(255, 255, 255, 0.28);
+}
+
+.holding-inline-sub-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.holding-inline-cat {
+  flex: 1;
+  min-width: 72px;
+  background: transparent;
+  border: 0.5px solid transparent;
+  border-radius: 4px;
+  padding: 1px 4px;
+  margin-left: -4px;
+  color: var(--text-secondary);
+  font-family: var(--font-sans);
+  font-size: 9.5px;
+  outline: none;
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+
+.holding-inline-cat:hover {
+  background: rgba(255, 255, 255, 0.04);
+}
+
+.holding-inline-cat:focus {
+  background: rgba(255, 255, 255, 0.07);
+  border-color: rgba(255, 255, 255, 0.26);
+  color: var(--text-primary);
+}
+
+/* Manual factsheet editor */
+.fs-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 10px;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.04);
+  border: 0.5px solid rgba(255, 255, 255, 0.1);
+}
+
+.fs-editor-hint {
+  font-size: 10px;
+  color: var(--text-secondary);
+}
+
+.fs-editor-hint code {
+  background: rgba(255, 255, 255, 0.09);
+  padding: 1px 4px;
+  border-radius: 4px;
+  color: var(--text-primary);
+}
+
+.field-textarea {
+  width: 100%;
+  resize: vertical;
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  border-radius: 8px;
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: 11px;
+  line-height: 1.4;
+  padding: 6px 8px;
+  outline: none;
+}
+
+.field-textarea:focus {
+  border-color: rgba(255, 255, 255, 0.34);
+}
+
 

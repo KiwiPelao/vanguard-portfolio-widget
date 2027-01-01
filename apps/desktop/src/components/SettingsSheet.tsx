@@ -40,6 +40,7 @@ interface SettingsSheetProps {
   driveStatus: DriveSyncStatus;
   autostart: boolean;
   isTauri: boolean;
+  lockedPosition?: boolean;
   appVersion: string;
   initialTab?: SettingsTabId;
   updateStatus: UpdateStatus;
@@ -84,6 +85,7 @@ export function SettingsSheet({
   driveStatus,
   autostart,
   isTauri,
+  lockedPosition = false,
   appVersion,
   initialTab = "positions",
   updateStatus,
@@ -181,6 +183,14 @@ export function SettingsSheet({
           : p.funds;
         return { ...p, contributions: { totalContributedEur: total }, funds: nextFunds };
       }),
+    }));
+  };
+
+  const updateFundLabel = (idx: number, field: "shortName" | "category", rawVal: string) => {
+    const safe = rawVal.slice(0, 48);
+    updateActivePortfolio((p) => ({
+      ...p,
+      funds: p.funds.map((f, i) => (i === idx ? { ...f, [field]: safe } : f)),
     }));
   };
 
@@ -447,7 +457,12 @@ export function SettingsSheet({
     setErrorMsg(null);
     try {
       const normalizedPortfolios = draft.portfolios.map((p) => {
-        const normalized = sortHoldingsByWeight(normalizeWeights(p.funds));
+        const sanitized = p.funds.map((f) => ({
+          ...f,
+          shortName: f.shortName.trim() || f.symbol,
+          category: f.category.trim() || "Activo",
+        }));
+        const normalized = sortHoldingsByWeight(normalizeWeights(sanitized));
         const funds =
           p.id === activePf.id && autoDistribute && p.contributions.totalContributedEur > 0
             ? distributeSharesByWeights(p.contributions.totalContributedEur, normalized, localNavs)
@@ -524,10 +539,23 @@ export function SettingsSheet({
   return (
     <div className="sheet-backdrop" onClick={onClose} role="dialog" aria-modal="true" aria-label="Ajustes">
       <div className="sheet-panel" onClick={(e) => e.stopPropagation()}>
-        <div className="sheet-header">
-          <div className="sheet-title-wrap">
-            <div className="sheet-title">Ajustes</div>
-            <div className="sheet-subtitle">v{appVersion} · portfolio.json v2</div>
+        <div
+          className={`sheet-header${!lockedPosition ? " drag-region" : ""}`}
+          data-tauri-drag-region={!lockedPosition ? "" : undefined}
+        >
+          <div
+            className="sheet-title-wrap"
+            data-tauri-drag-region={!lockedPosition ? "" : undefined}
+          >
+            <div className="sheet-title" data-tauri-drag-region={!lockedPosition ? "" : undefined}>
+              Ajustes
+            </div>
+            <div
+              className="sheet-subtitle"
+              data-tauri-drag-region={!lockedPosition ? "" : undefined}
+            >
+              v{appVersion} · portfolio.json v2
+            </div>
           </div>
           <button type="button" className="sheet-close-btn" onClick={onClose} aria-label="Cerrar ajustes">
             ×
@@ -707,12 +735,32 @@ export function SettingsSheet({
                   return (
                     <div key={f.id} className="holding-card-v2">
                       <div className="holding-card-top">
-                        <div style={{ minWidth: 0 }}>
-                          <div className="name">{f.shortName}</div>
-                          <div className="mini-label num">
-                            {f.category}
-                            {fxNote}
-                            {posNote}
+                        <div className="holding-label-inputs">
+                          <input
+                            type="text"
+                            className="holding-inline-name"
+                            maxLength={48}
+                            value={f.shortName}
+                            aria-label={`Nombre visible ${f.symbol}`}
+                            placeholder="Nombre corto"
+                            onChange={(e) => updateFundLabel(idx, "shortName", e.target.value)}
+                          />
+                          <div className="holding-inline-sub-row">
+                            <input
+                              type="text"
+                              className="holding-inline-cat"
+                              maxLength={48}
+                              value={f.category}
+                              aria-label={`Etiqueta ${f.symbol}`}
+                              placeholder="Etiqueta / categoría"
+                              onChange={(e) => updateFundLabel(idx, "category", e.target.value)}
+                            />
+                            {(fxNote || posNote) && (
+                              <span className="mini-label num" style={{ whiteSpace: "nowrap" }}>
+                                {fxNote}
+                                {posNote}
+                              </span>
+                            )}
                           </div>
                         </div>
                         <button

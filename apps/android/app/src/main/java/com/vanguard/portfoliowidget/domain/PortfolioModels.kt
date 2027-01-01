@@ -14,7 +14,9 @@ import java.util.UUID
 
 const val ALL_PORTFOLIOS_ID = "__ALL__"
 const val DEFAULT_PORTFOLIO_ID = "vanguard-default"
-val TIME_RANGES = listOf("1S", "1M", "3M", "YTD", "1A", "3A")
+const val BENCHMARK_SERIES_KEY = "__BENCH_MSCI_WORLD__"
+const val DEFAULT_RISK_FREE_RATE = 0.02
+val TIME_RANGES = listOf("1S", "1M", "3M", "YTD", "1A", "3A", "5A")
 
 val AppJson: Json = Json {
     ignoreUnknownKeys = true
@@ -27,6 +29,43 @@ val PrettyJson: Json = Json {
     encodeDefaults = true
     prettyPrint = true
 }
+
+@Serializable
+data class CustomFactsheetOverride(
+    val asOfDate: String? = null,
+    val top10TotalPct: Double? = null,
+    val topHoldings: List<NameWeight> = emptyList(),
+    val sectors: List<NameWeight> = emptyList(),
+    val markets: List<NameWeight> = emptyList(),
+    val pe: Double? = null,
+    val dividendYield: Double? = null,
+    val sri: Int? = null,
+    val source: String = "manual",
+)
+
+@Serializable
+data class ExternalHoldingsData(
+    val key: String = "",
+    val asOfDate: String? = null,
+    val top10TotalPct: Double? = null,
+    val topHoldings: List<NameWeight> = emptyList(),
+    val sectors: List<NameWeight> = emptyList(),
+    val markets: List<NameWeight> = emptyList(),
+    val source: String = "ft",
+    val fetchedAt: String = "",
+)
+
+@Serializable
+data class HoldingsCacheFile(
+    val items: Map<String, ExternalHoldingsData> = emptyMap(),
+)
+
+data class PortfolioWeightShare(
+    val id: String,
+    val name: String,
+    val weightRatio: Double,
+    val valueEur: Double? = null,
+)
 
 @Serializable
 data class DisplayConfig(
@@ -55,6 +94,7 @@ data class AssetHoldingConfig(
     val ocf: Double? = null,
     val targetWeight: Double,
     val shares: Double = 0.0,
+    val customFactsheet: CustomFactsheetOverride? = null,
 )
 
 @Serializable
@@ -139,6 +179,7 @@ data class EffectivePortfolio(
     val name: String,
     val isConsolidated: Boolean,
     val portfolioCount: Int,
+    val portfolioBreakdown: List<PortfolioWeightShare> = emptyList(),
     val entry: PortfolioEntry,
 )
 

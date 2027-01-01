@@ -1,5 +1,8 @@
 package com.vanguard.portfoliowidget.domain
 
+import kotlinx.serialization.Serializable
+
+@Serializable
 data class NameWeight(
     val name: String,
     val weightPct: Double,

@@ -115,6 +115,7 @@ class PortfolioGlanceWidget : GlanceAppWidget() {
             }
             val size = LocalSize.current
             val tier = resolveWidgetLayoutTier(size.width.value, size.height.value)
+            val widgetRanges = resolveWidgetRanges(size.width.value)
             val analytics = snapshot.analytics
             val heroBitmap = snapshot.heroBitmap
 
@@ -144,6 +145,7 @@ class PortfolioGlanceWidget : GlanceAppWidget() {
                         analytics = analytics,
                         mode = mode,
                         range = range,
+                        ranges = widgetRanges,
                         heroBitmap = heroBitmap,
                         bg = cardBg,
                         openIntent = openAppIntent,
@@ -154,6 +156,7 @@ class PortfolioGlanceWidget : GlanceAppWidget() {
                         analytics = analytics,
                         mode = mode,
                         range = range,
+                        ranges = widgetRanges,
                         heroBitmap = heroBitmap,
                         bg = cardBg,
                         openIntent = openAppIntent,
@@ -164,6 +167,7 @@ class PortfolioGlanceWidget : GlanceAppWidget() {
                         analytics = analytics,
                         mode = mode,
                         range = range,
+                        ranges = widgetRanges,
                         heroBitmap = heroBitmap,
                         bg = cardBg,
                         openIntent = openAppIntent,
@@ -174,6 +178,7 @@ class PortfolioGlanceWidget : GlanceAppWidget() {
                         analytics = analytics,
                         mode = mode,
                         range = range,
+                        ranges = widgetRanges,
                         heroBitmap = heroBitmap,
                         sparklines = snapshot.sparklines,
                         showSparklines = shouldShowSparklines(size.width.value),
@@ -375,6 +380,7 @@ class PortfolioGlanceWidget : GlanceAppWidget() {
         analytics: PortfolioSummaryAnalytics,
         mode: String,
         range: String,
+        ranges: List<String>,
         heroBitmap: android.graphics.Bitmap,
         bg: Color,
         openIntent: Intent,
@@ -439,7 +445,7 @@ class PortfolioGlanceWidget : GlanceAppWidget() {
                     .clickable(actionStartActivity(openIntent)),
             )
 
-            RangeBar(ranges = listOf("1M", "YTD", "1A"), active = range, compact = true)
+            RangeBar(ranges = ranges, active = range, compact = true)
         }
     }
 
@@ -450,6 +456,7 @@ class PortfolioGlanceWidget : GlanceAppWidget() {
         analytics: PortfolioSummaryAnalytics,
         mode: String,
         range: String,
+        ranges: List<String>,
         heroBitmap: android.graphics.Bitmap,
         bg: Color,
         openIntent: Intent,
@@ -521,7 +528,7 @@ class PortfolioGlanceWidget : GlanceAppWidget() {
 
             // 4. Range bar
             Box(modifier = GlanceModifier.fillMaxWidth().padding(top = 2.dp, bottom = 3.dp)) {
-                RangeBar(ranges = listOf("1M", "YTD", "1A"), active = range, compact = true)
+                RangeBar(ranges = ranges, active = range, compact = true)
             }
 
             // 5. Scrollable fund list without sparklines so narrow cards stay readable
@@ -550,6 +557,7 @@ class PortfolioGlanceWidget : GlanceAppWidget() {
         analytics: PortfolioSummaryAnalytics,
         mode: String,
         range: String,
+        ranges: List<String>,
         heroBitmap: android.graphics.Bitmap,
         bg: Color,
         openIntent: Intent,
@@ -627,7 +635,7 @@ class PortfolioGlanceWidget : GlanceAppWidget() {
                 }
             }
 
-            RangeBar(ranges = listOf("1M", "YTD", "1A", "3A"), active = range)
+            RangeBar(ranges = ranges, active = range)
         }
     }
 
@@ -638,6 +646,7 @@ class PortfolioGlanceWidget : GlanceAppWidget() {
         analytics: PortfolioSummaryAnalytics,
         mode: String,
         range: String,
+        ranges: List<String>,
         heroBitmap: android.graphics.Bitmap,
         sparklines: Map<String, android.graphics.Bitmap>,
         showSparklines: Boolean,
@@ -726,7 +735,7 @@ class PortfolioGlanceWidget : GlanceAppWidget() {
 
             // 4. Timeframe bar
             Box(modifier = GlanceModifier.fillMaxWidth().padding(top = 3.dp, bottom = 4.dp)) {
-                RangeBar(ranges = listOf("1M", "YTD", "1A", "3A"), active = range)
+                RangeBar(ranges = ranges, active = range)
             }
 
             // 5. Native scrollable fund list (all funds sorted by target weight descending)

@@ -1,6 +1,6 @@
 use crate::types::{
-    parse_or_migrate_config, DriveTokens, NavCacheFile, PortfolioConfigV2, WidgetError,
-    WindowGeometry, CACHE_TTL_SECONDS,
+    parse_or_migrate_config, DriveTokens, HoldingsCacheFile, NavCacheFile, PortfolioConfigV2,
+    WidgetError, WindowGeometry, CACHE_TTL_SECONDS, HOLDINGS_CACHE_TTL_SECONDS,
 };
 use chrono::{DateTime, Utc};
 use std::fs;
@@ -27,6 +27,10 @@ impl LocalStorage {
 
     pub fn nav_cache_path(&self) -> PathBuf {
         self.base_dir.join("nav_cache.json")
+    }
+
+    pub fn holdings_cache_path(&self) -> PathBuf {
+        self.base_dir.join("holdings_cache.json")
     }
 
     pub fn config_path(&self) -> PathBuf {
@@ -59,6 +63,28 @@ impl LocalStorage {
         let json = serde_json::to_string(cache)?;
         fs::write(self.nav_cache_path(), json)?;
         Ok(())
+    }
+
+    pub fn load_holdings_cache(&self) -> HoldingsCacheFile {
+        fs::read_to_string(self.holdings_cache_path())
+            .ok()
+            .and_then(|c| serde_json::from_str::<HoldingsCacheFile>(&c).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save_holdings_cache(&self, cache: &HoldingsCacheFile) -> Result<(), WidgetError> {
+        self.ensure_dir()?;
+        let json = serde_json::to_string(cache)?;
+        fs::write(self.holdings_cache_path(), json)?;
+        Ok(())
+    }
+
+    pub fn is_holdings_fresh(fetched_at: &str, now: DateTime<Utc>) -> bool {
+        if let Ok(ts) = DateTime::parse_from_rfc3339(fetched_at) {
+            let age = now.signed_duration_since(ts.with_timezone(&Utc)).num_seconds();
+            return (0..=HOLDINGS_CACHE_TTL_SECONDS).contains(&age);
+        }
+        false
     }
 
     pub fn is_cache_fresh(cache: &NavCacheFile, now: DateTime<Utc>) -> bool {

@@ -197,7 +197,7 @@ describe("computePortfolioAnalytics", () => {
     expect(res.hiddenCount).toBe(1);
     expect(res.funds).toHaveLength(1);
     expect(res.funds[0]?.id).toBe("VWCE.DE");
-    expect(res.funds[0]?.hasFactsheet).toBe(false);
+    expect(res.funds[0]?.hasFactsheet).toBe(true);
     expect(res.weightedOcf).toBeNull();
     expect(res.weightedOcfPartial).toBe(false);
     expect(res.periodReturnPct).toBeCloseTo(15, 4);

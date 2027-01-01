@@ -1,12 +1,37 @@
-import { FUND_CATALOG, getFundByIsin } from "./funds.ts";
+import { FUND_CATALOG, getFundByIsin, type NameWeight } from "./funds.ts";
 
-export type TimeRange = "1S" | "1M" | "3M" | "YTD" | "1A" | "3A";
+export type TimeRange = "1S" | "1M" | "3M" | "YTD" | "1A" | "3A" | "5A";
 export type DisplayMode = "percent" | "eur";
 export type WindowMode = "normal" | "always_on_top" | "desktop_pinned";
 
-export const TIME_RANGES: readonly TimeRange[] = ["1S", "1M", "3M", "YTD", "1A", "3A"];
+export const TIME_RANGES: readonly TimeRange[] = ["1S", "1M", "3M", "YTD", "1A", "3A", "5A"];
 export const ALL_PORTFOLIOS_ID = "__ALL__";
 export const DEFAULT_PORTFOLIO_ID = "vanguard-default";
+export const BENCHMARK_SERIES_KEY = "__BENCH_MSCI_WORLD__";
+export const DEFAULT_RISK_FREE_RATE = 0.02;
+
+export interface CustomFactsheetOverride {
+  asOfDate?: string | null;
+  top10TotalPct?: number | null;
+  topHoldings: NameWeight[];
+  sectors: NameWeight[];
+  markets: NameWeight[];
+  pe?: number | null;
+  dividendYield?: number | null;
+  sri?: number | null;
+  source?: "manual" | "ft" | "catalog";
+}
+
+export interface PortfolioWeightShare {
+  id: string;
+  name: string;
+  weightRatio: number;
+  valueEur: number | null;
+}
+
+export type SeriesPriceLookup = Readonly<
+  Record<string, { points: readonly { date: string; nav: number }[] }>
+>;
 
 export interface DisplayConfig {
   defaultMode: DisplayMode;
@@ -50,6 +75,7 @@ export interface AssetHoldingConfig {
   ocf?: number | null;
   targetWeight: number;
   shares: number;
+  customFactsheet?: CustomFactsheetOverride | null;
 }
 
 export interface PortfolioEntry {
@@ -73,6 +99,7 @@ export interface EffectivePortfolio {
   name: string;
   isConsolidated: boolean;
   portfolioCount: number;
+  portfolioBreakdown?: PortfolioWeightShare[];
   entry: PortfolioEntry;
 }
 
@@ -243,6 +270,74 @@ export function cloneDefaultConfig(): PortfolioConfigV1 {
   };
 }
 
+function sanitizeWeightList(raw: unknown): NameWeight[] {
+  if (!Array.isArray(raw)) return [];
+  const out: NameWeight[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue;
+    const obj = item as Partial<NameWeight>;
+    const name = typeof obj.name === "string" ? obj.name.trim().slice(0, 80) : "";
+    const w = obj.weightPct;
+    if (name && isFiniteNumber(w) && w > 0 && w <= 100) {
+      out.push({ name, weightPct: Number(w.toFixed(2)) });
+    }
+  }
+  return out.slice(0, 15);
+}
+
+export function sanitizeCustomFactsheet(raw: unknown): CustomFactsheetOverride | null {
+  if (!raw || typeof raw !== "object") return null;
+  const obj = raw as Partial<CustomFactsheetOverride>;
+  const topHoldings = sanitizeWeightList(obj.topHoldings);
+  const sectors = sanitizeWeightList(obj.sectors);
+  const markets = sanitizeWeightList(obj.markets);
+  if (topHoldings.length === 0 && sectors.length === 0 && markets.length === 0) {
+    return null;
+  }
+  return {
+    asOfDate:
+      typeof obj.asOfDate === "string" && obj.asOfDate.trim()
+        ? obj.asOfDate.trim().slice(0, 20)
+        : null,
+    top10TotalPct:
+      isFiniteNumber(obj.top10TotalPct) && obj.top10TotalPct >= 0 && obj.top10TotalPct <= 100
+        ? Number(obj.top10TotalPct.toFixed(1))
+        : null,
+    topHoldings,
+    sectors,
+    markets,
+    pe: isFiniteNumber(obj.pe) && obj.pe > 0 && obj.pe < 500 ? Number(obj.pe.toFixed(1)) : null,
+    dividendYield:
+      isFiniteNumber(obj.dividendYield) && obj.dividendYield >= 0 && obj.dividendYield <= 50
+        ? Number(obj.dividendYield.toFixed(2))
+        : null,
+    sri:
+      isFiniteNumber(obj.sri) && obj.sri >= 1 && obj.sri <= 7 ? Math.round(obj.sri) : null,
+    source:
+      obj.source === "ft" || obj.source === "catalog" || obj.source === "manual"
+        ? obj.source
+        : "manual",
+  };
+}
+
+function getLatestNavFromLookup(
+  seriesMap: SeriesPriceLookup | undefined,
+  holding: Pick<AssetHoldingConfig, "id" | "symbol" | "isin">,
+): number {
+  if (!seriesMap) return 0;
+  const s =
+    seriesMap[holding.id] ??
+    seriesMap[holding.symbol] ??
+    seriesMap[holding.symbol.toUpperCase()] ??
+    (holding.isin ? seriesMap[holding.isin] : undefined);
+  if (!s || s.points.length === 0) return 0;
+  for (let i = s.points.length - 1; i >= 0; i--) {
+    const v = s.points[i]!.nav;
+    if (Number.isFinite(v) && v > 0) return v;
+  }
+  return 0;
+}
+
 export function migrateConfigToV2(input: unknown): PortfolioConfigV2 {
   if (!input || typeof input !== "object") {
     return cloneDefaultConfigV2();
@@ -278,6 +373,7 @@ export function migrateConfigToV2(input: unknown): PortfolioConfigV2 {
             const isin = typeof f.isin === "string" && f.isin.trim() ? f.isin.trim().toUpperCase() : null;
             const def = isin ? getFundByIsin(isin) : undefined;
             const id = typeof f.id === "string" && f.id.trim() ? f.id.trim() : isin ?? symbol;
+            const customFactsheet = sanitizeCustomFactsheet(f.customFactsheet);
             return {
               id,
               symbol,
@@ -299,6 +395,7 @@ export function migrateConfigToV2(input: unknown): PortfolioConfigV2 {
               ocf: isFiniteNumber(f.ocf) && f.ocf >= 0 && f.ocf <= 0.2 ? f.ocf : def?.factsheet.ocf ?? null,
               targetWeight: isFiniteNumber(f.targetWeight) && f.targetWeight >= 0 ? f.targetWeight : 0,
               shares: isFiniteNumber(f.shares) && f.shares >= 0 ? f.shares : 0,
+              ...(customFactsheet ? { customFactsheet } : {}),
             };
           }),
       }))
@@ -507,6 +604,7 @@ export function validatePortfolioConfigV2(input: unknown): ValidationResultV2 {
         if (!isFiniteNumber(f.shares) || f.shares < 0) {
           errors.push(`shares debe ser >= 0 para ${aid}.`);
         }
+        const customFactsheet = sanitizeCustomFactsheet(f.customFactsheet);
         normFunds.push({
           id: aid,
           symbol,
@@ -528,6 +626,7 @@ export function validatePortfolioConfigV2(input: unknown): ValidationResultV2 {
               : null,
           targetWeight: Number((isFiniteNumber(f.targetWeight) ? f.targetWeight : 0).toFixed(6)),
           shares: Number((isFiniteNumber(f.shares) ? f.shares : 0).toFixed(6)),
+          ...(customFactsheet ? { customFactsheet } : {}),
         });
       }
 
@@ -698,18 +797,49 @@ export function sortHoldingsByWeight(funds: readonly AssetHoldingConfig[]): Asse
 export function resolveEffectivePortfolio(
   config: PortfolioConfigV2,
   targetId?: string,
+  seriesMap?: SeriesPriceLookup,
 ): EffectivePortfolio {
   const id = targetId ?? config.activePortfolioId;
   if (id === ALL_PORTFOLIOS_ID && config.portfolios.length > 1) {
+    const marketValues = config.portfolios.map((p) => {
+      let sum = 0;
+      for (const h of p.funds) {
+        if (h.shares > 0) {
+          const nav = getLatestNavFromLookup(seriesMap, h);
+          if (nav > 0) sum += h.shares * nav;
+        }
+      }
+      return sum;
+    });
+    const totalMarketEur = marketValues.reduce((acc, v) => acc + v, 0);
     const totalContributed = config.portfolios.reduce(
       (acc, p) => acc + p.contributions.totalContributedEur,
       0,
     );
-    const portfolioWeights = config.portfolios.map((p) =>
-      totalContributed > 0
-        ? p.contributions.totalContributedEur / totalContributed
-        : 1 / config.portfolios.length,
+    const allHaveMarketValue = marketValues.every((v) => v > 0);
+    const effValues = config.portfolios.map((p, idx) =>
+      allHaveMarketValue
+        ? marketValues[idx]!
+        : marketValues[idx]! > 0
+          ? marketValues[idx]!
+          : p.contributions.totalContributedEur,
     );
+    const totalEffValue = allHaveMarketValue
+      ? totalMarketEur
+      : effValues.reduce((acc, v) => acc + v, 0);
+
+    const portfolioWeights = config.portfolios.map((_p, idx) =>
+      totalEffValue > 0 ? effValues[idx]! / totalEffValue : 1 / config.portfolios.length,
+    );
+
+    const portfolioBreakdown: PortfolioWeightShare[] = config.portfolios
+      .map((p, idx) => ({
+        id: p.id,
+        name: p.name,
+        weightRatio: Number(portfolioWeights[idx]!.toFixed(6)),
+        valueEur: marketValues[idx]! > 0 ? Number(marketValues[idx]!.toFixed(2)) : null,
+      }))
+      .sort((a, b) => b.weightRatio - a.weightRatio);
 
     const bySymbol = new Map<string, AssetHoldingConfig>();
     config.portfolios.forEach((portfolio, pIdx) => {
@@ -724,6 +854,7 @@ export function resolveEffectivePortfolio(
           existing.targetWeight += scaledWeight;
           existing.shares += holding.shares;
           existing.ocf = existing.ocf ?? holding.ocf ?? null;
+          existing.customFactsheet = existing.customFactsheet ?? holding.customFactsheet ?? null;
         } else {
           bySymbol.set(key, {
             ...holding,
@@ -747,6 +878,7 @@ export function resolveEffectivePortfolio(
       name: "Todas las carteras",
       isConsolidated: true,
       portfolioCount: config.portfolios.length,
+      portfolioBreakdown,
       entry: {
         id: ALL_PORTFOLIOS_ID,
         name: "Todas las carteras",

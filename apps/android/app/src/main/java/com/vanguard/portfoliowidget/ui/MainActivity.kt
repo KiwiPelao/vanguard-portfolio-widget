@@ -98,6 +98,8 @@ class MainActivity : ComponentActivity() {
                                 onOpenSettings = { showSettings = true },
                                 onSelectFund = viewModel::selectFund,
                                 onClearFund = viewModel::clearFundSelection,
+                                onFetchAssetHoldings = viewModel::fetchAssetHoldings,
+                                onSaveCustomFactsheet = viewModel::saveCustomFactsheet,
                             )
                         }
                     }

@@ -30,6 +30,7 @@ interface WidgetShellProps {
   isStale: boolean;
   hasUpdateAvailable?: boolean;
   availableVersion?: string | null;
+  onOpenPortfolioFactsheet?: () => void;
   children: ReactNode;
 }
 
@@ -56,6 +57,7 @@ export function WidgetShell({
   isStale,
   hasUpdateAvailable,
   availableVersion,
+  onOpenPortfolioFactsheet,
   children,
 }: WidgetShellProps) {
   const [menuOpen, setMenuOpen] = useState(false);
@@ -158,6 +160,17 @@ export function WidgetShell({
           {showBack && <span className="widget-title">{title}</span>}
           {!showBack && subtitleTag && (
             <span className="widget-subtitle-tag">{subtitleTag}</span>
+          )}
+          {!showBack && onOpenPortfolioFactsheet && (
+            <button
+              type="button"
+              className="header-ficha-btn"
+              onClick={onOpenPortfolioFactsheet}
+              title="Ver ficha ponderada de la cartera"
+              aria-label="Ver ficha de la cartera"
+            >
+              Ficha
+            </button>
           )}
         </div>
 

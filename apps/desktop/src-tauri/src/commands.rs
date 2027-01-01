@@ -11,8 +11,8 @@ use widget_core::market_data::{
     fetch_assets_in_eur, resolve_asset_quote as fetch_asset_quote_meta, search_yahoo_assets,
 };
 use widget_core::types::{
-    parse_or_migrate_config, AssetQuoteMeta, AssetTerLookup, DriveSyncStatus, NavCacheFile,
-    NavFetchResult, PortfolioConfigV2, YahooSearchHit,
+    parse_or_migrate_config, AssetHoldingsData, AssetQuoteMeta, AssetTerLookup, DriveSyncStatus,
+    NavCacheFile, NavFetchResult, PortfolioConfigV2, YahooSearchHit, BENCHMARK_SERIES_KEY,
 };
 
 pub struct AppState {
@@ -38,7 +38,8 @@ pub async fn fetch_nav_history(
 
     if !force {
         if let Some(ref c) = cached {
-            let all_present = specs.iter().all(|s| c.series.contains_key(&s.id));
+            let all_present = specs.iter().all(|s| c.series.contains_key(&s.id))
+                && c.series.contains_key(BENCHMARK_SERIES_KEY);
             if all_present && LocalStorage::is_cache_fresh(c, Utc::now()) {
                 return Ok(NavFetchResult {
                     series: c.series.clone(),
@@ -110,6 +111,50 @@ pub async fn lookup_asset_ter(
         instrument_type.as_deref(),
     )
     .await)
+}
+
+#[tauri::command]
+pub async fn fetch_asset_holdings(
+    state: State<'_, AppState>,
+    symbol: String,
+    name: Option<String>,
+    isin: Option<String>,
+    ft_symbol: Option<String>,
+    force_refresh: Option<bool>,
+) -> Result<AssetHoldingsData, String> {
+    let key = isin
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(symbol.as_str())
+        .trim()
+        .to_uppercase();
+    let force = force_refresh.unwrap_or(false);
+    let mut cache = state.storage.load_holdings_cache();
+    if !force {
+        if let Some(existing) = cache.entries.get(&key) {
+            if let Some(ref ts) = existing.fetched_at {
+                if LocalStorage::is_holdings_fresh(ts, Utc::now()) {
+                    return Ok(existing.clone());
+                }
+            }
+        }
+    }
+
+    let mut data = widget_core::market_data::fetch_asset_holdings(
+        &symbol,
+        name.as_deref().unwrap_or(""),
+        isin.as_deref(),
+        ft_symbol.as_deref(),
+    )
+    .await;
+    if !data.top_holdings.is_empty() || !data.sectors.is_empty() || !data.markets.is_empty() {
+        data.fetched_at = Some(Utc::now().to_rfc3339());
+        cache.entries.insert(key, data.clone());
+        let _ = state.storage.save_holdings_cache(&cache);
+    } else if let Some(existing) = cache.entries.get(&key) {
+        return Ok(existing.clone());
+    }
+    Ok(data)
 }
 
 #[tauri::command]

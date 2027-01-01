@@ -4,8 +4,11 @@ import com.vanguard.portfoliowidget.domain.AppJson
 import com.vanguard.portfoliowidget.domain.AssetFetchSpec
 import com.vanguard.portfoliowidget.domain.AssetQuoteMeta
 import com.vanguard.portfoliowidget.domain.AssetTerLookup
+import com.vanguard.portfoliowidget.domain.BENCHMARK_SERIES_KEY
+import com.vanguard.portfoliowidget.domain.ExternalHoldingsData
 import com.vanguard.portfoliowidget.domain.FundCatalog
 import com.vanguard.portfoliowidget.domain.FundNavSeries
+import com.vanguard.portfoliowidget.domain.NameWeight
 import com.vanguard.portfoliowidget.domain.NavCacheFile
 import com.vanguard.portfoliowidget.domain.NavPoint
 import com.vanguard.portfoliowidget.domain.YahooSearchHit
@@ -392,6 +395,214 @@ object YahooFinanceClient {
         )
     }
 
+    private val htmlTagRegex = Regex("""<[^>]+>""")
+    private val multiSpaceRegex = Regex("""\s+""")
+    private val pctCellRegex = Regex("""([0-9]+(?:\.[0-9]+)?)\s*%""")
+    private val trRegex = Regex("""<tr[^>]*>(.*?)</tr>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+    private val cellRegex = Regex("""<t[hd][^>]*>(.*?)</t[hd]>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+    private val tableRegex = Regex("""<table[^>]*>(.*?)</table>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+    private val holdingTickerRegex = Regex("""\s+[A-Z0-9.]{1,8}:[A-Z]{2,5}$""")
+    private val weightingsRegex = Regex("""weightings""", RegexOption.IGNORE_CASE)
+    private val top10HeadingRegex = Regex("""top 10 holdings""", RegexOption.IGNORE_CASE)
+
+    private fun stripHtmlTags(input: String): String {
+        val noTags = input.replace(htmlTagRegex, " ")
+        val decoded = noTags
+            .replace("&amp;", "&")
+            .replace("&nbsp;", " ")
+            .replace("&#39;", "'")
+            .replace("&quot;", "\"")
+        return decoded.trim().replace(multiSpaceRegex, " ")
+    }
+
+    private fun parsePctCell(cell: String): Double? {
+        val trimmed = cell.trim()
+        // Skip signed 1-year performance cells like "+25.65%" or "-5.44%"
+        if (trimmed.startsWith("+") || trimmed.startsWith("-")) return null
+        val m = pctCellRegex.find(trimmed) ?: return null
+        val v = m.groupValues[1].toDoubleOrNull() ?: return null
+        return if (v.isFinite() && v in 0.0..100.0) round(v * 100.0) / 100.0 else null
+    }
+
+    private fun parseTableRows(tableHtml: String): List<List<String>> {
+        val rows = mutableListOf<List<String>>()
+        for (trMatch in trRegex.findAll(tableHtml)) {
+            val inner = trMatch.groupValues[1]
+            val cells = cellRegex.findAll(inner).map { stripHtmlTags(it.groupValues[1]) }.toList()
+            if (cells.isNotEmpty()) rows.add(cells)
+        }
+        return rows
+    }
+
+    fun parseFtHoldingsHtml(html: String): ExternalHoldingsData? {
+        val sectors = mutableListOf<NameWeight>()
+        val rawMarkets = mutableListOf<NameWeight>()
+        val topHoldings = mutableListOf<NameWeight>()
+        var top10TotalPct: Double? = null
+
+        val weightingsPos = weightingsRegex.find(html)?.range?.first ?: 0
+        val top10Pos = top10HeadingRegex.find(html)?.range?.first ?: html.length
+
+        if (weightingsPos < top10Pos) {
+            val weightSlice = html.substring(weightingsPos, top10Pos)
+            val tables = tableRegex.findAll(weightSlice).map { parseTableRows(it.groupValues[1]) }.toList()
+            tables.getOrNull(0)?.forEach { row ->
+                if (row.size >= 2 && row[0].isNotEmpty()) {
+                    val pct = parsePctCell(row[1])
+                    if (pct != null && pct > 0.0) sectors.add(NameWeight(row[0], pct))
+                }
+            }
+            tables.getOrNull(1)?.forEach { row ->
+                if (row.size >= 2 && row[0].isNotEmpty()) {
+                    val pct = parsePctCell(row[1])
+                    if (pct != null && pct > 0.0) rawMarkets.add(NameWeight(row[0], pct))
+                }
+            }
+        }
+
+        fun hasAny(names: Set<String>): Boolean =
+            rawMarkets.any { m -> names.any { it.equals(m.name, ignoreCase = true) } && m.weightPct > 0.0 }
+
+        val dropAmericas = hasAny(setOf("United States", "Canada", "Latin America"))
+        val dropAsia = hasAny(setOf("Developed Asia", "Emerging Asia", "Japan", "Australasia"))
+        val dropEurope = hasAny(setOf("Eurozone", "United Kingdom", "Europe - ex Euro", "Europe - Emerging"))
+
+        val markets = rawMarkets.filter { m ->
+            val n = m.name
+            !(dropAmericas && n.equals("Americas", ignoreCase = true)) &&
+                !(dropAsia && n.equals("Greater Asia", ignoreCase = true)) &&
+                !(dropEurope && n.equals("Greater Europe", ignoreCase = true))
+        }
+
+        if (top10Pos < html.length) {
+            val topSlice = html.substring(top10Pos)
+            for (match in tableRegex.findAll(topSlice).take(3)) {
+                val rows = parseTableRows(match.groupValues[1])
+                if (top10TotalPct == null && rows.any { r -> r.any { it.contains("per cent of portfolio", ignoreCase = true) } }) {
+                    for (r in rows) {
+                        if (r.size >= 2 && r[0].contains("--")) {
+                            top10TotalPct = parsePctCell(r[1])
+                        }
+                    }
+                    continue
+                }
+                if (topHoldings.isEmpty()) {
+                    for (r in rows) {
+                        if (r.size >= 3) {
+                            val pct = parsePctCell(r[2])
+                            val cleanName = r[0].replace(holdingTickerRegex, "").trim()
+                            if (cleanName.isNotEmpty() && pct != null && pct > 0.0) {
+                                topHoldings.add(NameWeight(cleanName, pct))
+                            }
+                        } else if (r.size == 2) {
+                            val pct = parsePctCell(r[1])
+                            val cleanName = r[0].replace(holdingTickerRegex, "").trim()
+                            if (cleanName.isNotEmpty() && !cleanName.contains("category", ignoreCase = true) && pct != null && pct > 0.0) {
+                                topHoldings.add(NameWeight(cleanName, pct))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (topHoldings.isEmpty() && sectors.isEmpty() && markets.isEmpty()) return null
+        val trimmedTop = topHoldings.take(10)
+        val total = top10TotalPct ?: trimmedTop.takeIf { it.isNotEmpty() }
+            ?.let { round(it.sumOf { h -> h.weightPct } * 10.0) / 10.0 }
+        return ExternalHoldingsData(
+            top10TotalPct = total,
+            topHoldings = trimmedTop,
+            sectors = sectors,
+            markets = markets,
+            source = "ft",
+        )
+    }
+
+    private suspend fun fetchFtHoldingsUrl(url: String): ExternalHoldingsData? = withContext(Dispatchers.IO) {
+        runCatching {
+            val req = Request.Builder()
+                .url(url)
+                .header("User-Agent", BROWSER_UA)
+                .header("Accept", "text/html")
+                .build()
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@runCatching null
+                parseFtHoldingsHtml(resp.body?.string().orEmpty())
+            }
+        }.getOrNull()
+    }
+
+    suspend fun fetchAssetHoldings(
+        symbol: String,
+        name: String = "",
+        isinHint: String? = null,
+        ftSymbolHint: String? = null,
+    ): ExternalHoldingsData? = withContext(Dispatchers.IO) {
+        val candidates = linkedSetOf<String>()
+        val directSyms = listOfNotNull(
+            ftSymbolHint?.trim()?.takeIf { it.isNotEmpty() },
+            isinHint?.trim()?.takeIf { it.isNotEmpty() }?.let { "${it.uppercase(Locale.US)}:EUR" },
+            isinHint?.trim()?.takeIf { it.isNotEmpty() }?.let { "${it.uppercase(Locale.US)}:USD" },
+        )
+        for (s in directSyms) {
+            val enc = URLEncoder.encode(s, "UTF-8")
+            candidates.add("https://markets.ft.com/data/funds/tearsheet/holdings?s=$enc")
+            candidates.add("https://markets.ft.com/data/etfs/tearsheet/holdings?s=$enc")
+        }
+        for (url in candidates) {
+            val hit = fetchFtHoldingsUrl(url)
+            if (hit != null) return@withContext hit
+        }
+
+        val trimmedSym = symbol.trim()
+        val baseSym = trimmedSym.substringBefore('.').trim()
+        val shortWords = name.trim().split(Regex("\\s+")).take(5).joinToString(" ").trim()
+        val queries = linkedSetOf<String>().apply {
+            if (isinHint != null && isinHint.isNotBlank()) add(isinHint.trim())
+            if (baseSym.length >= 2) add(baseSym)
+            if (trimmedSym.length >= 2) add(trimmedSym)
+            if (shortWords.length >= 3 && !shortWords.equals(trimmedSym, ignoreCase = true)) add(shortWords)
+        }
+
+        for (q in queries) {
+            val searchUrl = "https://markets.ft.com/data/searchapi/searchsecurities?query=${URLEncoder.encode(q, "UTF-8")}"
+            val searchUrls = runCatching {
+                val req = Request.Builder()
+                    .url(searchUrl)
+                    .header("User-Agent", BROWSER_UA)
+                    .header("Accept", "application/json")
+                    .build()
+                client.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) return@runCatching emptyList<String>()
+                    val root = AppJson.parseToJsonElement(resp.body?.string().orEmpty()).jsonObject
+                    val arr = root["data"]?.jsonObject?.get("security") as? JsonArray ?: return@runCatching emptyList()
+                    arr.mapNotNull { el ->
+                        val obj = el.jsonObject
+                        val rel = obj["url"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                        if (!rel.contains("/funds/tearsheet/") && !rel.contains("/etfs/tearsheet/")) {
+                            return@mapNotNull null
+                        }
+                        val ftSym = obj["symbol"]?.jsonPrimitive?.contentOrNull.orEmpty().trim()
+                        val rank = when {
+                            ftSym.endsWith(":EUR") -> 0
+                            ftSym.endsWith(":USD") -> 1
+                            else -> 2
+                        }
+                        val holdingsPath = rel.removePrefix("~").replace("/summary", "/holdings")
+                        rank to "https://markets.ft.com/data$holdingsPath"
+                    }.sortedBy { it.first }.map { it.second }.distinct().take(4)
+                }
+            }.getOrDefault(emptyList())
+
+            for (url in searchUrls) {
+                val hit = fetchFtHoldingsUrl(url)
+                if (hit != null) return@withContext hit
+            }
+        }
+        null
+    }
+
     suspend fun fetchAssetsInEur(
         specs: List<AssetFetchSpec>,
         cached: NavCacheFile?,
@@ -406,11 +617,27 @@ object YahooFinanceClient {
             async {
                 val enc = URLEncoder.encode(spec.symbol, "UTF-8")
                 val res = runCatching {
-                    val body = getWithHosts("/v8/finance/chart/$enc?range=5y&interval=1d", "application/json")
+                    val body = getWithHosts("/v8/finance/chart/$enc?range=10y&interval=1d", "application/json")
                     parseYahooChartWithCurrency(spec.id, spec.symbol, body)
                 }
                 spec to res
             }
+        }
+
+        // Fetch MSCI World EUR benchmark (EUNL.DE fallback IWDA.AS) in parallel for Beta calculation
+        val benchJob = async {
+            val benchSymbols = listOf("EUNL.DE", "IWDA.AS")
+            for (sym in benchSymbols) {
+                val enc = URLEncoder.encode(sym, "UTF-8")
+                val hit = runCatching {
+                    val body = getWithHosts("/v8/finance/chart/$enc?range=10y&interval=1d", "application/json")
+                    parseYahooChartWithCurrency(BENCHMARK_SERIES_KEY, sym, body).first
+                }.getOrNull()
+                if (hit != null && hit.points.size >= 60) {
+                    return@async hit
+                }
+            }
+            null
         }
 
         for ((spec, res) in jobs.awaitAll()) {
@@ -446,13 +673,22 @@ object YahooFinanceClient {
             }
         }
 
+        val benchLive = benchJob.await()
+        if (benchLive != null) {
+            outSeries[BENCHMARK_SERIES_KEY] = benchLive
+        } else {
+            cached?.series?.get(BENCHMARK_SERIES_KEY)?.let {
+                outSeries[BENCHMARK_SERIES_KEY] = it.copy(isStale = true)
+            }
+        }
+
         val fxMap = mutableMapOf<String, FundNavSeries>()
         val fxJobs = neededFx.map { ccy ->
             async {
                 val pair = "${ccy}EUR=X"
                 val enc = URLEncoder.encode(pair, "UTF-8")
                 ccy to runCatching {
-                    val body = getWithHosts("/v8/finance/chart/$enc?range=5y&interval=1d", "application/json")
+                    val body = getWithHosts("/v8/finance/chart/$enc?range=10y&interval=1d", "application/json")
                     parseYahooChartWithCurrency(pair, pair, body).first
                 }.getOrNull()
             }

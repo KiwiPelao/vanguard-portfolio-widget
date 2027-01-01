@@ -1,11 +1,16 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  buildFundFactsheetView,
+  buildPortfolioFactsheetView,
   cloneDefaultConfigV2,
   computePortfolioAnalytics,
   formatShortDateES,
   formatWeightES,
+  getFundByIsin,
   resolveEffectivePortfolio,
+  type CustomFactsheetOverride,
   type DisplayMode,
+  type ExternalHoldingsData,
   type NavSeriesMap,
   type PortfolioConfigV2,
   type TimeRange,
@@ -45,7 +50,11 @@ export default function App() {
   const [range, setRange] = useState<TimeRange>("YTD");
   const [displayMode, setDisplayMode] = useState<DisplayMode>("percent");
   const [selectedAssetId, setSelectedAssetId] = useState<string | null>(null);
-  const [factsheetIsin, setFactsheetIsin] = useState<string | null>(null);
+  const [factsheetTarget, setFactsheetTarget] = useState<
+    { kind: "portfolio" } | { kind: "fund"; holdingId: string } | null
+  >(null);
+  const [externalHoldings, setExternalHoldings] = useState<Record<string, ExternalHoldingsData>>({});
+  const [holdingsLoading, setHoldingsLoading] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsInitialTab, setSettingsInitialTab] = useState<SettingsTabId>("positions");
   const [scrub, setScrub] = useState<ScrubSelection | null>(null);
@@ -283,10 +292,82 @@ export default function App() {
     };
   }, [bridge.isTauri, config, handleCheckUpdate, loadMarketData]);
 
+  // Reinforce Windows topmost/layering mode whenever an overlay sheet opens or closes
+  useEffect(() => {
+    if (!bridge.isTauri) return;
+    void bridge.setWindowMode(config.display.windowMode).catch(() => {});
+  }, [bridge, config.display.windowMode, settingsOpen, factsheetTarget]);
+
   const effectivePortfolio = useMemo(
-    () => resolveEffectivePortfolio(config),
-    [config],
+    () => resolveEffectivePortfolio(config, undefined, seriesMap ?? undefined),
+    [config, seriesMap],
   );
+
+  const loadExternalHoldingsFor = useCallback(
+    async (
+      holdings: readonly typeof effectivePortfolio.entry.funds[number][],
+      forceRefresh = false,
+    ) => {
+      const targets = holdings.filter((h) => {
+        const hasCatalog = Boolean(h.isin && getFundByIsin(h.isin));
+        if (forceRefresh) return !hasCatalog;
+        if (hasCatalog) return false;
+        const hasCustom = Boolean(
+          h.customFactsheet &&
+            (h.customFactsheet.topHoldings.length > 0 ||
+              h.customFactsheet.sectors.length > 0 ||
+              h.customFactsheet.markets.length > 0),
+        );
+        if (hasCustom) return false;
+        return !externalHoldings[h.id] && !externalHoldings[h.symbol];
+      });
+      if (targets.length === 0) return;
+      setHoldingsLoading(true);
+      try {
+        const settled = await Promise.allSettled(
+          targets.map(async (h) => {
+            const data = await bridge.fetchAssetHoldings(
+              h.symbol,
+              h.name,
+              h.isin ?? null,
+              h.ftSymbol ?? null,
+              forceRefresh,
+            );
+            return { id: h.id, symbol: h.symbol, data };
+          }),
+        );
+        const updates: Record<string, ExternalHoldingsData> = {};
+        for (const r of settled) {
+          if (r.status === "fulfilled") {
+            updates[r.value.id] = r.value.data;
+            updates[r.value.symbol] = r.value.data;
+          }
+        }
+        if (Object.keys(updates).length > 0) {
+          setExternalHoldings((prev) => ({ ...prev, ...updates }));
+        }
+      } finally {
+        setHoldingsLoading(false);
+      }
+    },
+    [bridge, externalHoldings],
+  );
+
+  useEffect(() => {
+    if (!factsheetTarget) return;
+    if (factsheetTarget.kind === "portfolio") {
+      void loadExternalHoldingsFor(effectivePortfolio.entry.funds, false);
+    } else {
+      const targetHolding = effectivePortfolio.entry.funds.find(
+        (h) => h.id === factsheetTarget.holdingId,
+      );
+      if (targetHolding) {
+        void loadExternalHoldingsFor([targetHolding], false);
+      }
+    }
+    // Intentionally omit loadExternalHoldingsFor to avoid refetch loops on externalHoldings state updates
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [factsheetTarget, effectivePortfolio.id]);
 
   const analytics = useMemo(() => {
     if (!seriesMap) return null;
@@ -297,6 +378,40 @@ export default function App() {
       return null;
     }
   }, [seriesMap, config, range]);
+
+  const factsheetHolding = useMemo(() => {
+    if (!factsheetTarget || factsheetTarget.kind !== "fund") return null;
+    return (
+      effectivePortfolio.entry.funds.find((h) => h.id === factsheetTarget.holdingId) ?? null
+    );
+  }, [effectivePortfolio.entry.funds, factsheetTarget]);
+
+  const factsheetView = useMemo(() => {
+    if (!factsheetTarget || !seriesMap) return null;
+    if (factsheetTarget.kind === "portfolio") {
+      return buildPortfolioFactsheetView(
+        effectivePortfolio.name,
+        effectivePortfolio.entry,
+        analytics,
+        seriesMap,
+        externalHoldings,
+      );
+    }
+    if (!factsheetHolding) return null;
+    return buildFundFactsheetView(
+      factsheetHolding,
+      seriesMap,
+      externalHoldings[factsheetHolding.id] ?? externalHoldings[factsheetHolding.symbol],
+    );
+  }, [
+    analytics,
+    effectivePortfolio.entry,
+    effectivePortfolio.name,
+    externalHoldings,
+    factsheetHolding,
+    factsheetTarget,
+    seriesMap,
+  ]);
 
   const latestNavById = useMemo(() => {
     const map: Record<string, number> = {};
@@ -371,7 +486,7 @@ export default function App() {
     setConfig(saved);
     setSelectedAssetId(null);
     setRange(saved.display.defaultRange);
-    const eff = resolveEffectivePortfolio(saved);
+    const eff = resolveEffectivePortfolio(saved, undefined, seriesMap ?? undefined);
     const hasShares = eff.entry.funds.some((f) => f.shares > 0);
     setDisplayMode(saved.display.defaultMode === "eur" && hasShares ? "eur" : "percent");
     await bridge.setWindowMode(saved.display.windowMode);
@@ -383,6 +498,29 @@ export default function App() {
     if (anyMissing) {
       await loadMarketData(true, saved);
     }
+  };
+
+  const handleSaveCustomFactsheet = async (
+    holdingId: string,
+    override: CustomFactsheetOverride | null,
+  ) => {
+    const matchTarget = effectivePortfolio.entry.funds.find((h) => h.id === holdingId);
+    const matchSym = matchTarget?.symbol.toUpperCase();
+    const patched: PortfolioConfigV2 = {
+      ...config,
+      portfolios: config.portfolios.map((p) => ({
+        ...p,
+        funds: p.funds.map((f) => {
+          if (f.id === holdingId || (matchSym && f.symbol.toUpperCase() === matchSym)) {
+            return { ...f, customFactsheet: override };
+          }
+          return f;
+        }),
+      })),
+    };
+    const saved = await bridge.saveConfig(patched);
+    setConfig(saved);
+    showToast(override ? "Ficha manual guardada en la cartera" : "Restablecida ficha automática");
   };
 
   const handleToggleWindowMode = async () => {
@@ -462,6 +600,7 @@ export default function App() {
         setSettingsInitialTab("positions");
         setSettingsOpen(true);
       }}
+      onOpenPortfolioFactsheet={() => setFactsheetTarget({ kind: "portfolio" })}
       onClose={handleCloseWindow}
       windowMode={config.display.windowMode}
       onToggleWindowMode={() => void handleToggleWindowMode()}
@@ -505,6 +644,17 @@ export default function App() {
             scrub={scrub}
           />
 
+          {!selectedFund &&
+            effectivePortfolio.isConsolidated &&
+            analytics.portfolioBreakdown &&
+            analytics.portfolioBreakdown.length > 1 && (
+              <div className="breakdown-strip num">
+                {analytics.portfolioBreakdown
+                  .map((b) => `${b.name} ${formatWeightES(b.weightRatio, 1)}`)
+                  .join(" · ")}
+              </div>
+            )}
+
           <AreaChart
             points={chartPoints}
             range={range}
@@ -521,9 +671,9 @@ export default function App() {
               fund={selectedFund}
               mode={displayMode}
               hasRealPositions={analytics.hasRealPositions}
-              onOpenFactsheet={() => {
-                if (selectedFund.isin) setFactsheetIsin(selectedFund.isin);
-              }}
+              onOpenFactsheet={() =>
+                setFactsheetTarget({ kind: "fund", holdingId: selectedFund.id })
+              }
             />
           )}
 
@@ -560,8 +710,24 @@ export default function App() {
 
       {toast && <div className="preview-toast">{toast}</div>}
 
-      {factsheetIsin && (
-        <FactsheetDrawer isin={factsheetIsin} onClose={() => setFactsheetIsin(null)} />
+      {factsheetView && factsheetTarget && (
+        <FactsheetDrawer
+          view={factsheetView}
+          lockedPosition={config.display.lockedPosition}
+          loadingHoldings={holdingsLoading}
+          initialCustom={factsheetHolding?.customFactsheet ?? null}
+          onRefreshHoldings={
+            factsheetHolding
+              ? () => loadExternalHoldingsFor([factsheetHolding], true)
+              : undefined
+          }
+          onSaveCustomFactsheet={
+            factsheetHolding
+              ? (override) => handleSaveCustomFactsheet(factsheetHolding.id, override)
+              : undefined
+          }
+          onClose={() => setFactsheetTarget(null)}
+        />
       )}
 
       {settingsOpen && (
@@ -571,6 +737,7 @@ export default function App() {
           driveStatus={driveStatus}
           autostart={autostart}
           isTauri={bridge.isTauri}
+          lockedPosition={config.display.lockedPosition}
           appVersion={appVersion}
           initialTab={settingsInitialTab}
           updateStatus={updateStatus}
