@@ -107,6 +107,13 @@ data class YahooSearchHit(
 )
 
 @Serializable
+data class AssetTerLookup(
+    val ocf: Double? = null,
+    val isin: String? = null,
+    val ftSymbol: String? = null,
+)
+
+@Serializable
 data class AssetQuoteMeta(
     val symbol: String,
     val name: String,
@@ -116,6 +123,9 @@ data class AssetQuoteMeta(
     val instrumentType: String,
     val latestPriceNative: Double,
     val latestPriceEur: Double,
+    val ocf: Double? = null,
+    val isin: String? = null,
+    val ftSymbol: String? = null,
 )
 
 data class AssetFetchSpec(

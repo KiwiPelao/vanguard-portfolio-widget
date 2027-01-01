@@ -199,8 +199,82 @@ describe("computePortfolioAnalytics", () => {
     expect(res.funds[0]?.id).toBe("VWCE.DE");
     expect(res.funds[0]?.hasFactsheet).toBe(false);
     expect(res.weightedOcf).toBeNull();
+    expect(res.weightedOcfPartial).toBe(false);
     expect(res.periodReturnPct).toBeCloseTo(15, 4);
     expect(res.totalValueEur).toBeCloseTo(4600, 2);
+  });
+
+  it("weights TER by realWeight when shares exist, flags partial TER, and sorts funds by weight descending", () => {
+    const entry = {
+      id: "pf-ter",
+      name: "Mix",
+      currency: "EUR" as const,
+      contributions: { totalContributedEur: 10000 },
+      funds: [
+        {
+          id: "LOW_W",
+          symbol: "LOW_W",
+          isin: null,
+          name: "Fund High Cost",
+          shortName: "HighCost",
+          category: "Fondo",
+          currency: "EUR",
+          ocf: 0.01,
+          targetWeight: 0.3,
+          shares: 80, // 80 * 100 = 8000 (realWeight = 0.8)
+        },
+        {
+          id: "HIGH_W",
+          symbol: "HIGH_W",
+          isin: null,
+          name: "Fund Low Cost",
+          shortName: "LowCost",
+          category: "ETF",
+          currency: "EUR",
+          ocf: 0.001,
+          targetWeight: 0.5,
+          shares: 10, // 10 * 100 = 1000 (realWeight = 0.1)
+        },
+        {
+          id: "NO_TER",
+          symbol: "NO_TER",
+          isin: null,
+          name: "Missing TER",
+          shortName: "MissingTER",
+          category: "Fondo",
+          currency: "EUR",
+          ocf: null,
+          targetWeight: 0.2,
+          shares: 10, // 10 * 100 = 1000 (realWeight = 0.1)
+        },
+      ],
+    };
+    const series = makeSeries({
+      LOW_W: [
+        ["2025-12-30", 100],
+        ["2026-12-29", 100],
+      ],
+      HIGH_W: [
+        ["2025-12-30", 100],
+        ["2026-12-29", 100],
+      ],
+      NO_TER: [
+        ["2025-12-30", 100],
+        ["2026-12-29", 100],
+      ],
+    });
+    const res = computePortfolioAnalytics(series, entry, "YTD");
+    // Sorted by targetWeight descending: HIGH_W (0.5), LOW_W (0.3), NO_TER (0.2)
+    expect(res.funds.map((f) => f.id)).toEqual(["HIGH_W", "LOW_W", "NO_TER"]);
+    // Weighted by realWeight over known weights (0.8 + 0.1 = 0.9)
+    expect(res.weightedOcfPartial).toBe(true);
+    expect(res.weightedOcf).toBeCloseTo((0.8 * 0.01 + 0.1 * 0.001) / 0.9, 6);
+
+    // Zero TER (stock) is valid and removes partial flag
+    entry.funds[2]!.ocf = 0;
+    const full = computePortfolioAnalytics(series, entry, "YTD");
+    expect(full.weightedOcfPartial).toBe(false);
+    expect(full.weightedOcf).toBeCloseTo(0.8 * 0.01 + 0.1 * 0.001 + 0.1 * 0, 6);
   });
 
   it("skips holdings whose series is missing while loading", () => {

@@ -66,6 +66,7 @@ pub fn run() {
             commands::fetch_nav_history,
             commands::search_assets,
             commands::resolve_asset_quote,
+            commands::lookup_asset_ter,
             commands::load_config,
             commands::save_config,
             commands::export_config_file,

@@ -47,6 +47,7 @@ data class PortfolioSummaryAnalytics(
     val lastNavDate: String,
     val baseDate: String,
     val weightedOcf: Double?,
+    val weightedOcfPartial: Boolean = false,
     val hasRealPositions: Boolean,
     val periodReturnPct: Double,
     val dailyReturnPct: Double,
@@ -99,6 +100,13 @@ object PortfolioAnalytics {
         }
     }
 
+    fun sortHoldingsByWeight(funds: List<AssetHoldingConfig>): List<AssetHoldingConfig> =
+        funds.sortedWith(
+            compareByDescending<AssetHoldingConfig> { it.targetWeight }
+                .thenByDescending { it.shares }
+                .thenBy { it.shortName.lowercase() },
+        )
+
     fun resolveEffectivePortfolio(
         config: PortfolioConfigV2,
         targetId: String? = null,
@@ -125,6 +133,7 @@ object PortfolioAnalytics {
                         bySymbol[key] = existing.copy(
                             targetWeight = existing.targetWeight + scaledW,
                             shares = roundDecimals(existing.shares + holding.shares, 6),
+                            ocf = existing.ocf ?: holding.ocf,
                         )
                     } else {
                         bySymbol[key] = holding.copy(targetWeight = scaledW)
@@ -141,7 +150,7 @@ object PortfolioAnalytics {
                     name = "Todas las carteras",
                     currency = "EUR",
                     contributions = ContributionsConfig(roundDecimals(totalContributed, 2)),
-                    funds = normalizeWeights(bySymbol.values.toList()),
+                    funds = sortHoldingsByWeight(normalizeWeights(bySymbol.values.toList())),
                 ),
             )
         }
@@ -350,7 +359,7 @@ object PortfolioAnalytics {
 
         var ocfWSum = 0.0
         var ocfKnownW = 0.0
-        val funds = available.mapIndexed { i, h ->
+        val fundsUnsorted = available.mapIndexed { i, h ->
             val def = FundCatalog.getByIsin(h.isin)
             val s = normalizedSeries[h.id]!!
             val navs = aligned.navsByKey[h.id]!!
@@ -358,16 +367,18 @@ object PortfolioAnalytics {
             val latestNav = navs[n - 1]
             val prevNav = if (n >= 2) navs[n - 2] else latestNav
             val ocf = h.ocf ?: def?.factsheet?.ocf
-            if (ocf != null) {
-                ocfWSum += weights[i] * ocf
-                ocfKnownW += weights[i]
-            }
 
             val valEur = if (hasRealPositions) h.shares * latestNav else null
             val baseValEur = if (hasRealPositions) h.shares * baseNav else null
             val realWeight = if (valEur != null && totalValueEur != null && totalValueEur > 0.0) {
                 valEur / totalValueEur
             } else null
+
+            val terWeight = if (hasRealPositions && realWeight != null) realWeight else weights[i]
+            if (ocf != null && ocf.isFinite() && ocf >= 0.0) {
+                ocfWSum += terWeight * ocf
+                ocfKnownW += terWeight
+            }
 
             val sparkline = (startIdx until n).map { t ->
                 FundSparklinePoint(
@@ -403,11 +414,18 @@ object PortfolioAnalytics {
             )
         }
 
+        val funds = fundsUnsorted.sortedWith(
+            compareByDescending<FundAnalytics> { it.targetWeight }
+                .thenByDescending { it.shares }
+                .thenBy { it.shortName.lowercase() },
+        )
+
         return PortfolioSummaryAnalytics(
             range = range,
             lastNavDate = lastNavDate,
             baseDate = baseDate,
             weightedOcf = if (ocfKnownW > 0.0) ocfWSum / ocfKnownW else null,
+            weightedOcfPartial = ocfKnownW > 0.0 && ocfKnownW < 0.999,
             hasRealPositions = hasRealPositions,
             periodReturnPct = periodReturnPct,
             dailyReturnPct = effectiveDailyPct,

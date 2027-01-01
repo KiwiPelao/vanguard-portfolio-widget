@@ -75,6 +75,13 @@ pub fn find_default_fund(isin: &str) -> Option<&'static FundSymbolSpec> {
     DEFAULT_FUNDS.iter().find(|f| f.isin == isin)
 }
 
+pub fn find_default_fund_by_symbol(symbol: &str) -> Option<&'static FundSymbolSpec> {
+    let s = symbol.trim();
+    DEFAULT_FUNDS
+        .iter()
+        .find(|f| f.yahoo_symbol.eq_ignore_ascii_case(s) || f.isin.eq_ignore_ascii_case(s))
+}
+
 #[derive(Debug, Clone)]
 pub struct AssetFetchSpec {
     pub id: String,
@@ -92,6 +99,17 @@ pub struct YahooSearchHit {
     pub exchange: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct AssetTerLookup {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ocf: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isin: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ft_symbol: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AssetQuoteMeta {
@@ -103,6 +121,12 @@ pub struct AssetQuoteMeta {
     pub instrument_type: String,
     pub latest_price_native: f64,
     pub latest_price_eur: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ocf: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isin: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ft_symbol: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

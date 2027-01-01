@@ -25,6 +25,7 @@
 # Glance AppWidget & WorkManager
 -keep class * extends androidx.glance.appwidget.GlanceAppWidgetReceiver { *; }
 -keep class * extends androidx.glance.appwidget.action.ActionCallback { *; }
+-keep class androidx.glance.appwidget.GlanceRemoteViewsService { *; }
 -keep class * extends androidx.work.ListenableWorker { *; }
 
 # Google Play Services Auth

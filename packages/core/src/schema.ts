@@ -296,7 +296,7 @@ export function migrateConfigToV2(input: unknown): PortfolioConfigV2 {
                 typeof f.currency === "string" && f.currency.trim()
                   ? f.currency.trim().slice(0, 4)
                   : "EUR",
-              ocf: isFiniteNumber(f.ocf) ? f.ocf : def?.factsheet.ocf ?? null,
+              ocf: isFiniteNumber(f.ocf) && f.ocf >= 0 && f.ocf <= 0.2 ? f.ocf : def?.factsheet.ocf ?? null,
               targetWeight: isFiniteNumber(f.targetWeight) && f.targetWeight >= 0 ? f.targetWeight : 0,
               shares: isFiniteNumber(f.shares) && f.shares >= 0 ? f.shares : 0,
             };
@@ -522,7 +522,10 @@ export function validatePortfolioConfigV2(input: unknown): ValidationResultV2 {
           currency: (
             typeof f.currency === "string" && f.currency.trim() ? f.currency.trim() : "EUR"
           ).slice(0, 4),
-          ocf: isFiniteNumber(f.ocf) ? f.ocf : null,
+          ocf:
+            isFiniteNumber(f.ocf) && f.ocf >= 0 && f.ocf <= 0.2
+              ? Number(f.ocf.toFixed(6))
+              : null,
           targetWeight: Number((isFiniteNumber(f.targetWeight) ? f.targetWeight : 0).toFixed(6)),
           shares: Number((isFiniteNumber(f.shares) ? f.shares : 0).toFixed(6)),
         });
@@ -678,6 +681,16 @@ export function validatePortfolioConfig(input: unknown): ValidationResult {
   };
 }
 
+export function sortHoldingsByWeight(funds: readonly AssetHoldingConfig[]): AssetHoldingConfig[] {
+  return [...funds].sort((a, b) => {
+    const wDiff = b.targetWeight - a.targetWeight;
+    if (Math.abs(wDiff) > 1e-6) return wDiff;
+    const sDiff = b.shares - a.shares;
+    if (Math.abs(sDiff) > 1e-6) return sDiff;
+    return (a.shortName || a.symbol).localeCompare(b.shortName || b.symbol, "es");
+  });
+}
+
 /**
  * Resolves either a specific portfolio by id or merges all portfolios when
  * targetId === ALL_PORTFOLIOS_ID ("__ALL__").
@@ -710,6 +723,7 @@ export function resolveEffectivePortfolio(
         if (existing) {
           existing.targetWeight += scaledWeight;
           existing.shares += holding.shares;
+          existing.ocf = existing.ocf ?? holding.ocf ?? null;
         } else {
           bySymbol.set(key, {
             ...holding,
@@ -719,11 +733,13 @@ export function resolveEffectivePortfolio(
       }
     });
 
-    const mergedFunds = normalizeWeights(
-      Array.from(bySymbol.values()).map((f) => ({
-        ...f,
-        shares: Number(f.shares.toFixed(6)),
-      })),
+    const mergedFunds = sortHoldingsByWeight(
+      normalizeWeights(
+        Array.from(bySymbol.values()).map((f) => ({
+          ...f,
+          shares: Number(f.shares.toFixed(6)),
+        })),
+      ),
     );
 
     return {

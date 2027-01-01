@@ -73,6 +73,7 @@ export interface PortfolioSummaryAnalytics {
   lastNavDate: string;
   baseDate: string;
   weightedOcf: number | null;
+  weightedOcfPartial: boolean;
   hasRealPositions: boolean;
   periodReturnPct: number;
   dailyReturnPct: number;
@@ -388,10 +389,6 @@ export function computePortfolioAnalytics(
     const latestNav = navs[n - 1]!;
     const prevNav = n >= 2 ? navs[n - 2]! : latestNav;
     const ocf = holding.ocf ?? def?.factsheet.ocf ?? null;
-    if (ocf !== null) {
-      ocfWeightSum += weights[i]! * ocf;
-      ocfKnownWeight += weights[i]!;
-    }
 
     const fundDailyReturnPct = prevNav > 0 ? (latestNav / prevNav - 1) * 100 : 0;
     const fundPeriodReturnPct = baseNav > 0 ? (latestNav / baseNav - 1) * 100 : 0;
@@ -410,6 +407,12 @@ export function computePortfolioAnalytics(
         ? valueEur / totalValueEur
         : null;
     const weightDriftPct = realWeight !== null ? (realWeight - weights[i]!) * 100 : null;
+
+    const terWeight = hasRealPositions && realWeight !== null ? realWeight : weights[i]!;
+    if (ocf !== null && Number.isFinite(ocf) && ocf >= 0) {
+      ocfWeightSum += terWeight * ocf;
+      ocfKnownWeight += terWeight;
+    }
 
     const sparkline: FundSparklinePoint[] = [];
     for (let t = startIdx; t < n; t++) {
@@ -447,13 +450,23 @@ export function computePortfolioAnalytics(
     };
   });
 
+  funds.sort((a, b) => {
+    const wDiff = b.targetWeight - a.targetWeight;
+    if (Math.abs(wDiff) > 1e-6) return wDiff;
+    const sDiff = b.shares - a.shares;
+    if (Math.abs(sDiff) > 1e-6) return sDiff;
+    return a.shortName.localeCompare(b.shortName, "es");
+  });
+
   const weightedOcf = ocfKnownWeight > 0 ? ocfWeightSum / ocfKnownWeight : null;
+  const weightedOcfPartial = ocfKnownWeight > 0 && ocfKnownWeight < 0.999;
 
   return {
     range,
     lastNavDate,
     baseDate,
     weightedOcf,
+    weightedOcfPartial,
     hasRealPositions,
     periodReturnPct,
     dailyReturnPct: effectiveDailyReturnPct,

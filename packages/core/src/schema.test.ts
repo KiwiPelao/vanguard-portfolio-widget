@@ -8,6 +8,7 @@ import {
   migrateConfigToV2,
   normalizeWeights,
   resolveEffectivePortfolio,
+  sortHoldingsByWeight,
   validatePortfolioConfig,
   validatePortfolioConfigV2,
 } from "./index.ts";
@@ -121,5 +122,15 @@ describe("schema validation and v2 helpers", () => {
       migrated.display.windowMode = mode;
       expect(validatePortfolioConfigV2(migrated).valid).toBe(true);
     }
+  });
+
+  it("sorts holdings descending by targetWeight, shares, and shortName", () => {
+    const v2 = cloneDefaultConfigV2();
+    const sorted = sortHoldingsByWeight([
+      { ...v2.portfolios[0]!.funds[4]!, targetWeight: 0.08, shortName: "Japón", shares: 2 },
+      { ...v2.portfolios[0]!.funds[0]!, targetWeight: 0.44, shortName: "US 500", shares: 1 },
+      { ...v2.portfolios[0]!.funds[2]!, targetWeight: 0.08, shortName: "Emergentes", shares: 5 },
+    ]);
+    expect(sorted.map((f) => f.shortName)).toEqual(["US 500", "Emergentes", "Japón"]);
   });
 });

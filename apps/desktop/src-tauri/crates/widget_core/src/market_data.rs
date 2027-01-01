@@ -1,6 +1,7 @@
 use crate::types::{
-    AssetFetchSpec, AssetQuoteMeta, FundNavSeries, NavCacheFile, NavFetchResult, NavPoint,
-    WidgetError, YahooSearchHit,
+    find_default_fund, find_default_fund_by_symbol, AssetFetchSpec, AssetQuoteMeta,
+    AssetTerLookup, FundNavSeries, NavCacheFile, NavFetchResult, NavPoint, WidgetError,
+    YahooSearchHit,
 };
 use chrono::{DateTime, NaiveDate, TimeZone, Utc};
 use regex::Regex;
@@ -258,6 +259,199 @@ pub fn parse_ft_summary_html(html: &str) -> Result<NavPoint, WidgetError> {
     Ok(NavPoint { date: date_str, nav })
 }
 
+/// Parses Financial Times fund/ETF tearsheet HTML to extract Ongoing charge / Expense ratio as a decimal ratio (e.g. 1.09% -> 0.0109).
+pub fn parse_ft_ongoing_charge_html(html: &str) -> Option<f64> {
+    let re = Regex::new(
+        r"(?i)(?:Ongoing charge|Expense ratio|Total expense ratio)[^0-9]{0,200}([0-9]+(?:\.[0-9]+)?)\s*%",
+    )
+    .ok()?;
+    let cap = re.captures(html)?;
+    let pct: f64 = cap[1].parse().ok()?;
+    if pct.is_finite() && (0.0..=15.0).contains(&pct) {
+        Some(((pct / 100.0) * 100000.0).round() / 100000.0)
+    } else {
+        None
+    }
+}
+
+/// Extracts an ISIN prefix if an FT symbol starts with a valid 12-char ISIN (e.g. LU0690375182:EUR -> LU0690375182).
+pub fn extract_isin_from_ft_symbol(ft_symbol: &str) -> Option<String> {
+    let prefix = ft_symbol.split(':').next()?.trim().to_uppercase();
+    let re = Regex::new(r"^[A-Z]{2}[A-Z0-9]{9}[0-9]$").ok()?;
+    if re.is_match(&prefix) {
+        Some(prefix)
+    } else {
+        None
+    }
+}
+
+async fn fetch_ft_ter_from_url(client: &Client, url: &str) -> Option<f64> {
+    let resp = client
+        .get(url)
+        .header("Accept", "text/html")
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let html = resp.text().await.ok()?;
+    parse_ft_ongoing_charge_html(&html)
+}
+
+async fn resolve_ft_fund_ter(
+    client: &Client,
+    symbol: &str,
+    name: &str,
+    isin_hint: Option<&str>,
+    instrument_type: Option<&str>,
+) -> AssetTerLookup {
+    let clean_isin = isin_hint
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_uppercase());
+
+    if let Some(def) = clean_isin
+        .as_deref()
+        .and_then(find_default_fund)
+        .or_else(|| find_default_fund_by_symbol(symbol))
+    {
+        return AssetTerLookup {
+            ocf: Some(def.ocf),
+            isin: Some(def.isin.to_string()),
+            ft_symbol: Some(def.ft_symbol.to_string()),
+        };
+    }
+
+    if instrument_type
+        .map(|t| t.eq_ignore_ascii_case("EQUITY"))
+        .unwrap_or(false)
+    {
+        return AssetTerLookup {
+            ocf: Some(0.0),
+            isin: clean_isin,
+            ft_symbol: None,
+        };
+    }
+
+    // 1. Direct FT fund tearsheet lookup when ISIN is known
+    if let Some(ref isin) = clean_isin {
+        let ft_sym = format!("{isin}:EUR");
+        let url = format!(
+            "https://markets.ft.com/data/funds/tearsheet/summary?s={}",
+            urlencoding::encode(&ft_sym)
+        );
+        if let Some(ocf) = fetch_ft_ter_from_url(client, &url).await {
+            return AssetTerLookup {
+                ocf: Some(ocf),
+                isin: Some(isin.clone()),
+                ft_symbol: Some(ft_sym),
+            };
+        }
+    }
+
+    // 2. FT search API candidates: base symbol (before '.'), full symbol, short name
+    let mut queries: Vec<String> = Vec::new();
+    let trimmed_sym = symbol.trim();
+    if let Some(base) = trimmed_sym.split('.').next() {
+        let b = base.trim();
+        if b.len() >= 2 {
+            queries.push(b.to_string());
+        }
+    }
+    if trimmed_sym.len() >= 2 && !queries.iter().any(|q| q.eq_ignore_ascii_case(trimmed_sym)) {
+        queries.push(trimmed_sym.to_string());
+    }
+    let short_words: String = name.split_whitespace().take(5).collect::<Vec<_>>().join(" ");
+    if short_words.len() >= 3
+        && !short_words.eq_ignore_ascii_case(trimmed_sym)
+        && !queries.iter().any(|q| q.eq_ignore_ascii_case(&short_words))
+    {
+        queries.push(short_words);
+    }
+
+    for q in queries {
+        let search_url = format!(
+            "https://markets.ft.com/data/searchapi/searchsecurities?query={}",
+            urlencoding::encode(&q)
+        );
+        let Ok(resp) = client
+            .get(&search_url)
+            .header("Accept", "application/json")
+            .send()
+            .await
+        else {
+            continue;
+        };
+        if !resp.status().is_success() {
+            continue;
+        }
+        let Ok(body) = resp.text().await else {
+            continue;
+        };
+        let Ok(root) = serde_json::from_str::<Value>(&body) else {
+            continue;
+        };
+        let Some(items) = root.pointer("/data/security").and_then(|v| v.as_array()) else {
+            continue;
+        };
+
+        let mut candidates: Vec<(String, String, bool)> = Vec::new();
+        for item in items {
+            let rel_url = item.get("url").and_then(|v| v.as_str()).unwrap_or("");
+            if !rel_url.contains("/funds/tearsheet/") && !rel_url.contains("/etfs/tearsheet/") {
+                continue;
+            }
+            let ft_sym = item
+                .get("symbol")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let path = rel_url.trim_start_matches('~');
+            let full_url = format!("https://markets.ft.com/data{path}");
+            let is_eur = ft_sym.ends_with(":EUR");
+            candidates.push((full_url, ft_sym, is_eur));
+        }
+        candidates.sort_by_key(|c| !c.2);
+
+        for (full_url, ft_sym, _) in candidates.into_iter().take(2) {
+            if let Some(ocf) = fetch_ft_ter_from_url(client, &full_url).await {
+                let resolved_isin = clean_isin
+                    .clone()
+                    .or_else(|| extract_isin_from_ft_symbol(&ft_sym));
+                return AssetTerLookup {
+                    ocf: Some(ocf),
+                    isin: resolved_isin,
+                    ft_symbol: if ft_sym.is_empty() {
+                        None
+                    } else {
+                        Some(ft_sym)
+                    },
+                };
+            }
+        }
+    }
+
+    AssetTerLookup {
+        ocf: None,
+        isin: clean_isin,
+        ft_symbol: None,
+    }
+}
+
+pub async fn lookup_asset_ter(
+    symbol: &str,
+    name: &str,
+    isin_hint: Option<&str>,
+    instrument_type: Option<&str>,
+) -> AssetTerLookup {
+    let Ok(client) = build_http_client() else {
+        return AssetTerLookup::default();
+    };
+    resolve_ft_fund_ter(&client, symbol, name, isin_hint, instrument_type).await
+}
+
 async fn fetch_yahoo_chart_raw(
     client: &Client,
     symbol: &str,
@@ -444,6 +638,15 @@ pub async fn resolve_asset_quote(symbol: &str) -> Result<AssetQuoteMeta, WidgetE
         name.chars().take(24).collect()
     };
 
+    let ter_info = resolve_ft_fund_ter(
+        &client,
+        &canonical_symbol,
+        &name,
+        None,
+        Some(&instrument_type),
+    )
+    .await;
+
     Ok(AssetQuoteMeta {
         symbol: canonical_symbol,
         name,
@@ -453,6 +656,9 @@ pub async fn resolve_asset_quote(symbol: &str) -> Result<AssetQuoteMeta, WidgetE
         instrument_type,
         latest_price_native: latest_native,
         latest_price_eur: latest_eur,
+        ocf: ter_info.ocf,
+        isin: ter_info.isin,
+        ft_symbol: ter_info.ft_symbol,
     })
 }
 
@@ -687,5 +893,21 @@ mod tests {
         let pt = parse_ft_summary_html(html).unwrap();
         assert_eq!(pt.nav, 1234.56);
         assert_eq!(pt.date, "2026-11-30");
+    }
+
+    #[test]
+    fn parses_ft_ongoing_charge_and_isin() {
+        let fund_html = r#"<li><span>Ongoing charge</span><span>1.09%</span></li>"#;
+        assert_eq!(parse_ft_ongoing_charge_html(fund_html), Some(0.0109));
+
+        let etf_html = r#"<li><span>Expense ratio</span><span>0.03%</span></li>"#;
+        assert_eq!(parse_ft_ongoing_charge_html(etf_html), Some(0.0003));
+
+        assert_eq!(parse_ft_ongoing_charge_html("<div>no fee data</div>"), None);
+        assert_eq!(
+            extract_isin_from_ft_symbol("LU0690375182:EUR"),
+            Some("LU0690375182".to_string())
+        );
+        assert_eq!(extract_isin_from_ft_symbol("VWCE:GER:EUR"), None);
     }
 }

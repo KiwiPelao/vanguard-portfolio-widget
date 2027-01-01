@@ -76,6 +76,7 @@ class MainActivity : ComponentActivity() {
                                 initialNavs = viewModel.latestNavMap(),
                                 onSearchAssets = viewModel::searchAssets,
                                 onResolveAssetQuote = viewModel::resolveAssetQuote,
+                                onLookupAssetTer = viewModel::lookupAssetTer,
                                 onExportJson = viewModel::exportConfigJson,
                                 onImportJson = viewModel::importConfigJson,
                                 onSaveConfig = viewModel::saveConfig,
@@ -84,7 +85,7 @@ class MainActivity : ComponentActivity() {
                                 onConsumeDriveResolution = viewModel::consumeDriveResolution,
                                 onDisconnectDrive = viewModel::disconnectDrive,
                                 onCheckUpdate = { viewModel.checkForUpdates(silent = false) },
-                                onInstallUpdate = viewModel::downloadAndInstallUpdate,
+                                onOpenUpdate = viewModel::openUpdateInBrowser,
                                 onBack = { showSettings = false },
                             )
                         } else {

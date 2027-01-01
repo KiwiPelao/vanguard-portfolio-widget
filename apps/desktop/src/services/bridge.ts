@@ -1,5 +1,7 @@
 import {
+  FUND_CATALOG,
   cloneDefaultConfigV2,
+  getFundByIsin,
   migrateConfigToV2,
   validatePortfolioConfigV2,
   type NavSeriesMap,
@@ -29,6 +31,12 @@ export interface YahooSearchHit {
   exchange: string;
 }
 
+export interface AssetTerLookup {
+  ocf: number | null;
+  isin: string | null;
+  ftSymbol: string | null;
+}
+
 export interface AssetQuoteMeta {
   symbol: string;
   name: string;
@@ -38,6 +46,9 @@ export interface AssetQuoteMeta {
   instrumentType: string;
   latestPriceNative: number;
   latestPriceEur: number;
+  ocf?: number | null;
+  isin?: string | null;
+  ftSymbol?: string | null;
 }
 
 export interface NavFetchResult {
@@ -67,6 +78,12 @@ export interface PlatformBridge {
   fetchNavHistory(forceRefresh?: boolean, config?: PortfolioConfigV2): Promise<NavFetchResult>;
   searchAssets(query: string): Promise<YahooSearchHit[]>;
   resolveAssetQuote(symbol: string): Promise<AssetQuoteMeta>;
+  lookupAssetTer(
+    symbol: string,
+    name?: string,
+    isin?: string | null,
+    instrumentType?: string,
+  ): Promise<AssetTerLookup>;
   loadConfig(): Promise<PortfolioConfigV2>;
   saveConfig(config: PortfolioConfigV2): Promise<PortfolioConfigV2>;
   exportConfigFile(config: PortfolioConfigV2): Promise<string>;
@@ -205,6 +222,115 @@ function convertPointsToEur(
   });
 }
 
+function parseFtOngoingChargeHtml(html: string): number | null {
+  const m = html.match(
+    /(?:Ongoing charge|Expense ratio|Total expense ratio)[^0-9]{0,200}([0-9]+(?:\.[0-9]+)?)\s*%/i,
+  );
+  if (!m?.[1]) return null;
+  const pct = Number.parseFloat(m[1]);
+  if (Number.isFinite(pct) && pct >= 0 && pct <= 15) {
+    return Number((pct / 100).toFixed(5));
+  }
+  return null;
+}
+
+function extractIsinFromFtSymbol(ftSym: string): string | null {
+  const prefix = (ftSym.split(":")[0] ?? "").trim().toUpperCase();
+  return /^[A-Z]{2}[A-Z0-9]{9}[0-9]$/.test(prefix) ? prefix : null;
+}
+
+async function lookupAssetTerViaProxy(
+  symbol: string,
+  name = "",
+  isinHint?: string | null,
+  instrumentType?: string,
+): Promise<AssetTerLookup> {
+  const cleanIsin = isinHint?.trim().toUpperCase() || null;
+  const def =
+    (cleanIsin ? getFundByIsin(cleanIsin) : undefined) ??
+    FUND_CATALOG.find(
+      (f) =>
+        f.yahooSymbol.toUpperCase() === symbol.trim().toUpperCase() ||
+        f.isin.toUpperCase() === symbol.trim().toUpperCase(),
+    );
+  if (def) {
+    return { ocf: def.factsheet.ocf, isin: def.isin, ftSymbol: def.ftSymbol };
+  }
+  if (instrumentType?.toUpperCase() === "EQUITY") {
+    return { ocf: 0, isin: cleanIsin, ftSymbol: null };
+  }
+  if (!canUseLocalProxy()) {
+    return { ocf: null, isin: cleanIsin, ftSymbol: null };
+  }
+
+  const fetchTerFromPath = async (pathAndQuery: string): Promise<number | null> => {
+    try {
+      const r = await fetch(`/api/ft${pathAndQuery}`);
+      if (!r.ok) return null;
+      return parseFtOngoingChargeHtml(await r.text());
+    } catch {
+      return null;
+    }
+  };
+
+  if (cleanIsin) {
+    const ftSym = `${cleanIsin}:EUR`;
+    const ocf = await fetchTerFromPath(
+      `/data/funds/tearsheet/summary?s=${encodeURIComponent(ftSym)}`,
+    );
+    if (ocf !== null) {
+      return { ocf, isin: cleanIsin, ftSymbol: ftSym };
+    }
+  }
+
+  const trimmedSym = symbol.trim();
+  const baseSym = (trimmedSym.split(".")[0] ?? "").trim();
+  const shortName = name.split(/\s+/).slice(0, 5).join(" ").trim();
+  const queries = Array.from(
+    new Set([baseSym, trimmedSym, shortName].filter((q) => q.length >= 2)),
+  );
+
+  for (const q of queries) {
+    try {
+      const sr = await fetch(
+        `/api/ft/data/searchapi/searchsecurities?query=${encodeURIComponent(q)}`,
+      );
+      if (!sr.ok) continue;
+      const json = (await sr.json()) as {
+        data?: { security?: Array<{ url?: string; symbol?: string }> };
+      };
+      const items = (json.data?.security ?? [])
+        .filter(
+          (s) =>
+            typeof s.url === "string" &&
+            (s.url.includes("/funds/tearsheet/") || s.url.includes("/etfs/tearsheet/")),
+        )
+        .map((s) => ({
+          path: `/data${s.url!.replace(/^~/, "")}`,
+          ftSym: (s.symbol ?? "").trim(),
+          isEur: (s.symbol ?? "").trim().endsWith(":EUR"),
+        }))
+        .sort((a, b) => Number(b.isEur) - Number(a.isEur))
+        .slice(0, 2);
+
+      for (const cand of items) {
+        const ocf = await fetchTerFromPath(cand.path);
+        if (ocf !== null) {
+          return {
+            ocf,
+            isin: cleanIsin ?? extractIsinFromFtSymbol(cand.ftSym),
+            ftSymbol: cand.ftSym || null,
+          };
+        }
+      }
+    } catch {
+      // continue to next query
+    }
+  }
+
+  return { ocf: null, isin: cleanIsin, ftSymbol: null };
+}
+
 function createTauriBridge(): PlatformBridge {
   let pendingUpdate: import("@tauri-apps/plugin-updater").Update | null = null;
 
@@ -227,6 +353,14 @@ function createTauriBridge(): PlatformBridge {
     },
     async resolveAssetQuote(symbol) {
       return tauriInvoke<AssetQuoteMeta>("resolve_asset_quote", { symbol });
+    },
+    async lookupAssetTer(symbol, name, isin, instrumentType) {
+      return tauriInvoke<AssetTerLookup>("lookup_asset_ter", {
+        symbol,
+        name: name ?? null,
+        isin: isin ?? null,
+        instrumentType: instrumentType ?? null,
+      });
     },
     async loadConfig() {
       const raw = await tauriInvoke<unknown>("load_config");
@@ -527,6 +661,12 @@ function createBrowserBridge(): PlatformBridge {
           latestEur = latestNative;
         }
       }
+      const terInfo = await lookupAssetTerViaProxy(
+        data.symbol,
+        data.name,
+        null,
+        data.instrumentType,
+      );
       return {
         symbol: data.symbol,
         name: data.name,
@@ -536,7 +676,13 @@ function createBrowserBridge(): PlatformBridge {
         instrumentType: data.instrumentType,
         latestPriceNative: latestNative,
         latestPriceEur: latestEur,
+        ocf: terInfo.ocf,
+        isin: terInfo.isin,
+        ftSymbol: terInfo.ftSymbol,
       };
+    },
+    async lookupAssetTer(symbol, name, isin, instrumentType) {
+      return lookupAssetTerViaProxy(symbol, name, isin, instrumentType);
     },
     async loadConfig() {
       try {

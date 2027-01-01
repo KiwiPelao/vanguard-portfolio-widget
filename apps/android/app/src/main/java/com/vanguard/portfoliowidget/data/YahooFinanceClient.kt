@@ -3,6 +3,8 @@ package com.vanguard.portfoliowidget.data
 import com.vanguard.portfoliowidget.domain.AppJson
 import com.vanguard.portfoliowidget.domain.AssetFetchSpec
 import com.vanguard.portfoliowidget.domain.AssetQuoteMeta
+import com.vanguard.portfoliowidget.domain.AssetTerLookup
+import com.vanguard.portfoliowidget.domain.FundCatalog
 import com.vanguard.portfoliowidget.domain.FundNavSeries
 import com.vanguard.portfoliowidget.domain.NavCacheFile
 import com.vanguard.portfoliowidget.domain.NavPoint
@@ -216,6 +218,122 @@ object YahooFinanceClient {
         return parseYahooSearchJson(body)
     }
 
+    private val ftTerRegex = Regex(
+        """(?:Ongoing charge|Expense ratio|Total expense ratio)[^0-9]{0,200}([0-9]+(?:\.[0-9]+)?)\s*%""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val isinRegex = Regex("""^[A-Z]{2}[A-Z0-9]{9}[0-9]$""")
+
+    fun parseFtOngoingChargeHtml(html: String): Double? {
+        val m = ftTerRegex.find(html) ?: return null
+        val pct = m.groupValues[1].toDoubleOrNull() ?: return null
+        return if (pct.isFinite() && pct in 0.0..15.0) {
+            round((pct / 100.0) * 100000.0) / 100000.0
+        } else {
+            null
+        }
+    }
+
+    fun extractIsinFromFtSymbol(ftSymbol: String): String? {
+        val prefix = ftSymbol.substringBefore(':').trim().uppercase(Locale.US)
+        return if (isinRegex.matches(prefix)) prefix else null
+    }
+
+    private suspend fun fetchFtTerFromUrl(url: String): Double? = withContext(Dispatchers.IO) {
+        runCatching {
+            val req = Request.Builder()
+                .url(url)
+                .header("User-Agent", BROWSER_UA)
+                .header("Accept", "text/html")
+                .build()
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@runCatching null
+                parseFtOngoingChargeHtml(resp.body?.string().orEmpty())
+            }
+        }.getOrNull()
+    }
+
+    suspend fun lookupAssetTer(
+        symbol: String,
+        name: String = "",
+        isinHint: String? = null,
+        instrumentType: String? = null,
+    ): AssetTerLookup = withContext(Dispatchers.IO) {
+        val cleanIsin = isinHint?.trim()?.takeIf { it.isNotEmpty() }?.uppercase(Locale.US)
+        val trimmedSym = symbol.trim()
+        val def = cleanIsin?.let { FundCatalog.getByIsin(it) }
+            ?: FundCatalog.ALL.firstOrNull {
+                it.yahooSymbol.equals(trimmedSym, ignoreCase = true) ||
+                    it.isin.equals(trimmedSym, ignoreCase = true)
+            }
+        if (def != null) {
+            return@withContext AssetTerLookup(
+                ocf = def.factsheet.ocf,
+                isin = def.isin,
+                ftSymbol = def.ftSymbol,
+            )
+        }
+        if (instrumentType.equals("EQUITY", ignoreCase = true)) {
+            return@withContext AssetTerLookup(ocf = 0.0, isin = cleanIsin, ftSymbol = null)
+        }
+
+        if (cleanIsin != null) {
+            val ftSym = "$cleanIsin:EUR"
+            val url = "https://markets.ft.com/data/funds/tearsheet/summary?s=${URLEncoder.encode(ftSym, "UTF-8")}"
+            val direct = fetchFtTerFromUrl(url)
+            if (direct != null) {
+                return@withContext AssetTerLookup(ocf = direct, isin = cleanIsin, ftSymbol = ftSym)
+            }
+        }
+
+        val baseSym = trimmedSym.substringBefore('.').trim()
+        val shortWords = name.trim().split(Regex("\\s+")).take(5).joinToString(" ").trim()
+        val queries = linkedSetOf<String>().apply {
+            if (baseSym.length >= 2) add(baseSym)
+            if (trimmedSym.length >= 2) add(trimmedSym)
+            if (shortWords.length >= 3 && !shortWords.equals(trimmedSym, ignoreCase = true)) add(shortWords)
+        }
+
+        for (q in queries) {
+            val searchUrl = "https://markets.ft.com/data/searchapi/searchsecurities?query=${URLEncoder.encode(q, "UTF-8")}"
+            val candidates = runCatching {
+                val req = Request.Builder()
+                    .url(searchUrl)
+                    .header("User-Agent", BROWSER_UA)
+                    .header("Accept", "application/json")
+                    .build()
+                client.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) return@runCatching emptyList()
+                    val root = AppJson.parseToJsonElement(resp.body?.string().orEmpty()).jsonObject
+                    val arr = root["data"]?.jsonObject?.get("security") as? JsonArray ?: return@runCatching emptyList()
+                    arr.mapNotNull { el ->
+                        val obj = el.jsonObject
+                        val relUrl = obj["url"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                        if (!relUrl.contains("/funds/tearsheet/") && !relUrl.contains("/etfs/tearsheet/")) {
+                            return@mapNotNull null
+                        }
+                        val ftSym = obj["symbol"]?.jsonPrimitive?.contentOrNull.orEmpty().trim()
+                        val fullUrl = "https://markets.ft.com/data${relUrl.removePrefix("~")}"
+                        Triple(fullUrl, ftSym, ftSym.endsWith(":EUR"))
+                    }.sortedByDescending { it.third }.take(2)
+                }
+            }.getOrDefault(emptyList())
+
+            for ((fullUrl, ftSym, _) in candidates) {
+                val ocf = fetchFtTerFromUrl(fullUrl)
+                if (ocf != null) {
+                    return@withContext AssetTerLookup(
+                        ocf = ocf,
+                        isin = cleanIsin ?: extractIsinFromFtSymbol(ftSym),
+                        ftSymbol = ftSym.ifEmpty { null },
+                    )
+                }
+            }
+        }
+
+        AssetTerLookup(ocf = null, isin = cleanIsin, ftSymbol = null)
+    }
+
     suspend fun resolveAssetQuote(symbol: String): AssetQuoteMeta {
         val encoded = URLEncoder.encode(symbol.trim(), "UTF-8")
         val body = getWithHosts("/v8/finance/chart/$encoded?range=5d&interval=1d", "application/json")
@@ -252,6 +370,12 @@ object YahooFinanceClient {
 
         val name = longName.ifEmpty { shortName.ifEmpty { canonical } }
         val displayShort = if (shortName.isNotEmpty() && shortName != canonical) shortName else name.take(24)
+        val terInfo = lookupAssetTer(
+            symbol = canonical,
+            name = name,
+            isinHint = null,
+            instrumentType = instType,
+        )
 
         return AssetQuoteMeta(
             symbol = canonical,
@@ -262,6 +386,9 @@ object YahooFinanceClient {
             instrumentType = instType,
             latestPriceNative = latestNative,
             latestPriceEur = latestEur,
+            ocf = terInfo.ocf,
+            isin = terInfo.isin,
+            ftSymbol = terInfo.ftSymbol,
         )
     }
 

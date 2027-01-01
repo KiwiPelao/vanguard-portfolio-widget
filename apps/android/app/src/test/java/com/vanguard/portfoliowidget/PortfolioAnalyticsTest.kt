@@ -121,4 +121,32 @@ class PortfolioAnalyticsTest {
         assertNull(FundCatalog.getByIsin("UNKNOWN"))
         assertFalse(PortfolioAnalytics.isPositive(-2.5))
     }
+
+    @Test
+    fun weightsTerByRealWeightFlagsPartialAndSortsByWeight() {
+        val entry = PortfolioEntry(
+            id = "pf-ter",
+            name = "Mix",
+            contributions = ContributionsConfig(10000.0),
+            funds = listOf(
+                AssetHoldingConfig(id = "LOW_W", symbol = "LOW_W", name = "HighCost", shortName = "HighCost", category = "Fondo", ocf = 0.01, targetWeight = 0.3, shares = 80.0),
+                AssetHoldingConfig(id = "HIGH_W", symbol = "HIGH_W", name = "LowCost", shortName = "LowCost", category = "ETF", ocf = 0.001, targetWeight = 0.5, shares = 10.0),
+                AssetHoldingConfig(id = "NO_TER", symbol = "NO_TER", name = "Missing", shortName = "Missing", category = "Fondo", ocf = null, targetWeight = 0.2, shares = 10.0),
+            ),
+        )
+        val navs = seriesOf(
+            "LOW_W" to listOf("2025-12-30" to 100.0, "2026-12-29" to 100.0),
+            "HIGH_W" to listOf("2025-12-30" to 100.0, "2026-12-29" to 100.0),
+            "NO_TER" to listOf("2025-12-30" to 100.0, "2026-12-29" to 100.0),
+        )
+        val partial = PortfolioAnalytics.computeForEntry(navs, entry, "YTD")
+        assertEquals(listOf("HIGH_W", "LOW_W", "NO_TER"), partial.funds.map { it.id })
+        assertTrue(partial.weightedOcfPartial)
+        assertEquals((0.8 * 0.01 + 0.1 * 0.001) / 0.9, partial.weightedOcf ?: 0.0, 0.00001)
+
+        val completeEntry = entry.copy(funds = entry.funds.map { if (it.id == "NO_TER") it.copy(ocf = 0.0) else it })
+        val full = PortfolioAnalytics.computeForEntry(navs, completeEntry, "YTD")
+        assertFalse(full.weightedOcfPartial)
+        assertEquals(0.8 * 0.01 + 0.1 * 0.001, full.weightedOcf ?: 0.0, 0.00001)
+    }
 }

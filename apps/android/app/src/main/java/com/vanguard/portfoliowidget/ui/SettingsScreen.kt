@@ -32,7 +32,6 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
@@ -61,6 +60,7 @@ import androidx.compose.ui.unit.sp
 import com.vanguard.portfoliowidget.domain.ALL_PORTFOLIOS_ID
 import com.vanguard.portfoliowidget.domain.AssetHoldingConfig
 import com.vanguard.portfoliowidget.domain.AssetQuoteMeta
+import com.vanguard.portfoliowidget.domain.AssetTerLookup
 import com.vanguard.portfoliowidget.domain.ContributionsConfig
 import com.vanguard.portfoliowidget.domain.Formatters
 import com.vanguard.portfoliowidget.domain.PortfolioAnalytics
@@ -81,6 +81,7 @@ fun SettingsScreen(
     initialNavs: Map<String, Double>,
     onSearchAssets: suspend (String) -> List<YahooSearchHit>,
     onResolveAssetQuote: suspend (String) -> AssetQuoteMeta,
+    onLookupAssetTer: suspend (String, String, String?, String?) -> AssetTerLookup,
     onExportJson: suspend () -> String,
     onImportJson: (String) -> Unit,
     onSaveConfig: (PortfolioConfigV2) -> Unit,
@@ -89,14 +90,22 @@ fun SettingsScreen(
     onConsumeDriveResolution: () -> Unit,
     onDisconnectDrive: () -> Unit,
     onCheckUpdate: () -> Unit,
-    onInstallUpdate: () -> Unit,
+    onOpenUpdate: () -> Unit,
     onBack: () -> Unit,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
     var tab by remember { mutableStateOf("positions") }
-    var draft by remember(state.config) { mutableStateOf(state.config) }
+    var draft by remember(state.config) {
+        mutableStateOf(
+            state.config.copy(
+                portfolios = state.config.portfolios.map { p ->
+                    p.copy(funds = PortfolioAnalytics.sortHoldingsByWeight(p.funds))
+                },
+            ),
+        )
+    }
     var editingPfId by remember(state.config) {
         mutableStateOf(
             if (state.config.activePortfolioId != ALL_PORTFOLIOS_ID &&
@@ -111,6 +120,8 @@ fun SettingsScreen(
     var autoDistribute by remember { mutableStateOf(true) }
     var sharesSyncSeq by remember { mutableStateOf(0) }
     var normalizeSeq by remember { mutableStateOf(0) }
+    var terSyncSeq by remember { mutableStateOf(0) }
+    var terBusy by remember { mutableStateOf(false) }
     var localNavs by remember { mutableStateOf(initialNavs) }
     var searchDialogOpen by remember { mutableStateOf(false) }
     var newPfDialogOpen by remember { mutableStateOf(false) }
@@ -190,7 +201,7 @@ fun SettingsScreen(
             Button(
                 onClick = {
                     val normalizedPortfolios = draft.portfolios.map { p ->
-                        val norm = PortfolioAnalytics.normalizeWeights(p.funds)
+                        val norm = PortfolioAnalytics.sortHoldingsByWeight(PortfolioAnalytics.normalizeWeights(p.funds))
                         val funds = if (p.id == activePf.id && autoDistribute && p.contributions.totalContributedEur > 0) {
                             PortfolioAnalytics.distributeSharesByWeights(p.contributions.totalContributedEur, norm, localNavs)
                         } else norm
@@ -360,7 +371,7 @@ fun SettingsScreen(
                                             normalizeSeq++
                                             updateActivePf { p ->
                                                 val rem = p.funds.filterIndexed { i, _ -> i != idx }
-                                                val norm = PortfolioAnalytics.normalizeWeights(rem)
+                                                val norm = PortfolioAnalytics.sortHoldingsByWeight(PortfolioAnalytics.normalizeWeights(rem))
                                                 p.copy(
                                                     funds = if (autoDistribute && p.contributions.totalContributedEur > 0) {
                                                         sharesSyncSeq++
@@ -375,7 +386,7 @@ fun SettingsScreen(
                                     }
                                 }
                             }
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                 DecimalInputField(
                                     value = f.targetWeight * 100.0,
                                     decimals = 2,
@@ -405,18 +416,84 @@ fun SettingsScreen(
                                         updateActivePf { p -> p.copy(funds = p.funds.mapIndexed { i, h -> if (i == idx) h.copy(shares = s) else h }) }
                                     },
                                 )
+                                OptionalDecimalInputField(
+                                    value = f.ocf?.let { it * 100.0 },
+                                    decimals = 2,
+                                    syncKey = "${activePf.id}-${f.id}-t-$terSyncSeq",
+                                    label = "TER %",
+                                    placeholder = "—",
+                                    modifier = Modifier.weight(0.85f),
+                                    onValueChange = { rawTer ->
+                                        val nextOcf = rawTer?.coerceIn(0.0, 20.0)?.div(100.0)
+                                        updateActivePf { p -> p.copy(funds = p.funds.mapIndexed { i, h -> if (i == idx) h.copy(ocf = nextOcf) else h }) }
+                                    },
+                                )
                             }
                         }
                     }
 
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        OutlinedButton(onClick = { searchDialogOpen = true }) {
-                            Text("+ Añadir fondo / ETF", color = OledColors.Green, fontSize = 12.sp)
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedButton(onClick = { searchDialogOpen = true }) {
+                                Text("+ Añadir fondo / ETF", color = OledColors.Green, fontSize = 12.sp)
+                            }
+                            if (activePf.funds.any { it.ocf == null }) {
+                                OutlinedButton(
+                                    enabled = !terBusy,
+                                    onClick = {
+                                        val pfId = activePf.id
+                                        val missing = activePf.funds.filter { it.ocf == null }
+                                        if (missing.isEmpty()) return@OutlinedButton
+                                        terBusy = true
+                                        notice = null
+                                        scope.launch {
+                                            val found = mutableMapOf<String, AssetTerLookup>()
+                                            for (item in missing) {
+                                                val res = runCatching {
+                                                    onLookupAssetTer(item.symbol, item.name, item.isin, item.category)
+                                                }.getOrNull()
+                                                if (res != null && (res.ocf != null || res.isin != null || res.ftSymbol != null)) {
+                                                    found[item.id] = res
+                                                }
+                                            }
+                                            if (found.isNotEmpty()) {
+                                                draft = draft.copy(
+                                                    portfolios = draft.portfolios.map { p ->
+                                                        if (p.id != pfId) p
+                                                        else p.copy(
+                                                            funds = p.funds.map { h ->
+                                                                val hit = found[h.id] ?: return@map h
+                                                                h.copy(
+                                                                    ocf = h.ocf ?: hit.ocf,
+                                                                    isin = h.isin ?: hit.isin,
+                                                                    ftSymbol = h.ftSymbol ?: hit.ftSymbol,
+                                                                )
+                                                            },
+                                                        )
+                                                    },
+                                                )
+                                                terSyncSeq++
+                                                val detectedCount = found.values.count { it.ocf != null }
+                                                notice = if (detectedCount > 0) {
+                                                    "TER detectado en $detectedCount/${missing.size} fondo(s) vía Financial Times."
+                                                } else {
+                                                    "No se encontró TER automático; puedes escribirlo manualmente."
+                                                }
+                                            } else {
+                                                notice = "No se encontró TER automático; puedes escribirlo manualmente."
+                                            }
+                                            terBusy = false
+                                        }
+                                    },
+                                ) {
+                                    Text(if (terBusy) "Buscando…" else "Detectar TER", color = OledColors.TextPrimary, fontSize = 12.sp)
+                                }
+                            }
                         }
                         if (abs(weightSumPct - 100.0) > 0.15 && activePf.funds.isNotEmpty()) {
                             OutlinedButton(onClick = {
                                 normalizeSeq++
-                                updateActivePf { p -> p.copy(funds = PortfolioAnalytics.normalizeWeights(p.funds)) }
+                                updateActivePf { p -> p.copy(funds = PortfolioAnalytics.sortHoldingsByWeight(PortfolioAnalytics.normalizeWeights(p.funds))) }
                             }) {
                                 Text("Normalizar 100%", color = OledColors.TextPrimary, fontSize = 12.sp)
                             }
@@ -547,31 +624,28 @@ fun SettingsScreen(
                             "checking" -> Text("Buscando última versión Android en GitHub Releases…", color = OledColors.TextSecondary, fontSize = 12.sp)
                             "up-to-date" -> Text("Tienes instalada la última versión (v$appVersion).", color = OledColors.Green, fontSize = 12.sp)
                             "available" -> Text("Nueva versión disponible: v${state.update.info?.latestVersion}", color = OledColors.Green, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
-                            "downloading" -> {
-                                val pct = if (state.update.totalBytes > 0) (state.update.downloadedBytes.toFloat() / state.update.totalBytes).coerceIn(0f, 1f) else null
-                                Text("Descargando APK…", color = OledColors.TextPrimary, fontSize = 12.sp)
-                                Spacer(Modifier.height(6.dp))
-                                if (pct != null) {
-                                    LinearProgressIndicator(progress = { pct }, modifier = Modifier.fillMaxWidth(), color = OledColors.Green, trackColor = OledColors.Hairline)
-                                } else {
-                                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth(), color = OledColors.Green, trackColor = OledColors.Hairline)
-                                }
-                            }
                             "error" -> Text(state.update.error ?: "Error comprobando actualizaciones.", color = OledColors.Red, fontSize = 12.sp)
                             else -> Text("Comprueba si hay un nuevo APK firmado en GitHub Releases.", color = OledColors.TextSecondary, fontSize = 12.sp)
                         }
                         Spacer(Modifier.height(10.dp))
                         if (state.update.status == "available") {
-                            Button(
-                                onClick = onInstallUpdate,
-                                colors = ButtonDefaults.buttonColors(containerColor = Color.White, contentColor = Color.Black),
-                            ) {
-                                Text("Descargar e instalar v${state.update.info?.latestVersion}", fontSize = 12.sp)
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Button(
+                                    onClick = onOpenUpdate,
+                                    colors = ButtonDefaults.buttonColors(containerColor = Color.White, contentColor = Color.Black),
+                                ) {
+                                    Text("Descargar APK v${state.update.info?.latestVersion}", fontSize = 12.sp)
+                                }
+                                Text(
+                                    "La descarga se abre en el navegador del sistema (sin permiso REQUEST_INSTALL_PACKAGES).",
+                                    color = OledColors.TextTertiary,
+                                    fontSize = 11.sp,
+                                )
                             }
                         } else {
                             Button(
                                 onClick = onCheckUpdate,
-                                enabled = state.update.status != "checking" && state.update.status != "downloading",
+                                enabled = state.update.status != "checking",
                                 colors = ButtonDefaults.buttonColors(containerColor = Color.White, contentColor = Color.Black),
                             ) {
                                 Text("Buscar actualizaciones", fontSize = 12.sp)
@@ -647,24 +721,26 @@ fun SettingsScreen(
                 } else {
                     val qUp = query.trim().uppercase()
                     val isinMatch = if (Regex("^[A-Z]{2}[A-Z0-9]{9}[0-9]$").matches(qUp)) qUp else null
+                    val resolvedIsin = isinMatch ?: meta.isin
                     val holding = AssetHoldingConfig(
-                        id = isinMatch ?: meta.symbol,
+                        id = resolvedIsin ?: meta.symbol,
                         symbol = meta.symbol,
-                        isin = isinMatch,
-                        ftSymbol = isinMatch?.let { "$it:EUR" },
+                        isin = resolvedIsin,
+                        ftSymbol = meta.ftSymbol ?: resolvedIsin?.let { "$it:EUR" },
                         name = meta.name,
                         shortName = meta.shortName.ifBlank { hit.shortName.ifBlank { meta.symbol } }.take(28),
                         category = if (hit.quoteType == "MUTUALFUND") "Fondo" else hit.quoteType,
                         currency = meta.currency,
-                        ocf = null,
+                        ocf = meta.ocf,
                         targetWeight = if (activePf.funds.isEmpty()) 1.0 else 0.0,
                         shares = 0.0,
                     )
                     if (meta.latestPriceEur > 0.0) {
                         localNavs = localNavs + (holding.id to meta.latestPriceEur) + (holding.symbol to meta.latestPriceEur)
                     }
-                    updateActivePf { p -> p.copy(funds = p.funds + holding) }
-                    notice = "Añadido ${holding.shortName} (${meta.currency}${if (!meta.currency.equals("EUR", true)) " → EUR" else ""})."
+                    updateActivePf { p -> p.copy(funds = PortfolioAnalytics.sortHoldingsByWeight(p.funds + holding)) }
+                    val terNote = meta.ocf?.let { " · TER ${Formatters.formatPercentES(it * 100.0, decimals = 2, withSign = false)}" }.orEmpty()
+                    notice = "Añadido ${holding.shortName} (${meta.currency}${if (!meta.currency.equals("EUR", true)) " → EUR" else ""})$terNote."
                 }
                 searchDialogOpen = false
             },
@@ -804,6 +880,45 @@ private fun DecimalInputField(
             text = filtered
             val parsed = filtered.replace(",", ".").toDoubleOrNull()?.coerceAtLeast(0.0) ?: 0.0
             onValueChange(parsed)
+        },
+        label = { Text(label, fontSize = 10.sp) },
+        placeholder = if (placeholder != null) ({ Text(placeholder) }) else null,
+        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+        singleLine = true,
+        modifier = modifier,
+        colors = oledFieldColors(),
+    )
+}
+
+private fun formatOptionalNum(value: Double?, decimals: Int): String =
+    when {
+        value == null -> ""
+        value == 0.0 -> "0"
+        else -> String.format(Locale.US, "%.${decimals}f", value).trimEnd('0').trimEnd('.')
+    }
+
+@Composable
+private fun OptionalDecimalInputField(
+    value: Double?,
+    decimals: Int,
+    syncKey: Any,
+    label: String,
+    placeholder: String? = null,
+    modifier: Modifier = Modifier,
+    onValueChange: (Double?) -> Unit,
+) {
+    var text by remember(syncKey) { mutableStateOf(formatOptionalNum(value, decimals)) }
+    OutlinedTextField(
+        value = text,
+        onValueChange = { raw ->
+            val filtered = raw.filter { it.isDigit() || it == '.' || it == ',' }
+            text = filtered
+            if (filtered.isBlank()) {
+                onValueChange(null)
+            } else {
+                val parsed = filtered.replace(",", ".").toDoubleOrNull()?.coerceAtLeast(0.0)
+                if (parsed != null) onValueChange(parsed)
+            }
         },
         label = { Text(label, fontSize = 10.sp) },
         placeholder = if (placeholder != null) ({ Text(placeholder) }) else null,

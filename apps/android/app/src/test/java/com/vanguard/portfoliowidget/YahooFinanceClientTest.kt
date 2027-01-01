@@ -70,4 +70,17 @@ class YahooFinanceClientTest {
         assertTrue(GitHubApkUpdater.isNewerSemVer("1.0.0", "android-v1.1.0"))
         assertFalse(GitHubApkUpdater.isNewerSemVer("1.1.0", "1.0.9"))
     }
+
+    @Test
+    fun parsesFtOngoingChargeAndIsin() {
+        val fundHtml = """<li><span>Ongoing charge</span><span>1.09%</span></li>"""
+        assertEquals(0.0109, YahooFinanceClient.parseFtOngoingChargeHtml(fundHtml) ?: -1.0, 0.00001)
+
+        val etfHtml = """<li><span>Expense ratio</span><span>0.03%</span></li>"""
+        assertEquals(0.0003, YahooFinanceClient.parseFtOngoingChargeHtml(etfHtml) ?: -1.0, 0.00001)
+
+        assertEquals(null, YahooFinanceClient.parseFtOngoingChargeHtml("<div>sin dato</div>"))
+        assertEquals("LU0690375182", YahooFinanceClient.extractIsinFromFtSymbol("LU0690375182:EUR"))
+        assertEquals(null, YahooFinanceClient.extractIsinFromFtSymbol("VWCE:GER:EUR"))
+    }
 }

@@ -60,6 +60,7 @@ export default function App() {
   const [updateProgress, setUpdateProgress] = useState<UpdateProgress | null>(null);
   const [updateError, setUpdateError] = useState<string | null>(null);
   const toastTimerRef = useRef<number | null>(null);
+  const terBackfillDoneRef = useRef(false);
 
   const showToast = useCallback((message: string) => {
     setToast(message);
@@ -164,6 +165,70 @@ export default function App() {
       }
       if (mounted) {
         await loadMarketData(false, loadedConfig);
+      }
+
+      if (mounted && !terBackfillDoneRef.current) {
+        terBackfillDoneRef.current = true;
+        const missing = new Map<string, { symbol: string; name: string; isin: string | null; category: string }>();
+        for (const p of loadedConfig.portfolios) {
+          for (const f of p.funds) {
+            if (f.ocf === null || f.ocf === undefined) {
+              missing.set(f.symbol.toUpperCase(), {
+                symbol: f.symbol,
+                name: f.name || f.shortName,
+                isin: f.isin ?? null,
+                category: f.category,
+              });
+            }
+          }
+        }
+        if (missing.size > 0) {
+          const found = new Map<string, { ocf: number; isin: string | null; ftSymbol: string | null }>();
+          for (const [key, item] of missing) {
+            try {
+              const info = await bridge.lookupAssetTer(
+                item.symbol,
+                item.name,
+                item.isin,
+                item.category.toUpperCase() === "EQUITY" ? "EQUITY" : undefined,
+              );
+              if (info.ocf !== null && Number.isFinite(info.ocf)) {
+                found.set(key, { ocf: info.ocf, isin: info.isin, ftSymbol: info.ftSymbol });
+              }
+            } catch {
+              // ignore network errors during silent backfill
+            }
+          }
+          if (mounted && found.size > 0) {
+            let changed = false;
+            const patched: PortfolioConfigV2 = {
+              ...loadedConfig,
+              portfolios: loadedConfig.portfolios.map((p) => ({
+                ...p,
+                funds: p.funds.map((f) => {
+                  if (f.ocf !== null && f.ocf !== undefined) return f;
+                  const hit = found.get(f.symbol.toUpperCase());
+                  if (!hit) return f;
+                  changed = true;
+                  return {
+                    ...f,
+                    ocf: hit.ocf,
+                    isin: f.isin ?? hit.isin ?? null,
+                    ftSymbol: f.ftSymbol ?? hit.ftSymbol ?? null,
+                  };
+                }),
+              })),
+            };
+            if (changed) {
+              try {
+                const saved = await bridge.saveConfig(patched);
+                if (mounted) setConfig(saved);
+              } catch {
+                // ignore save errors
+              }
+            }
+          }
+        }
       }
     })();
 
@@ -378,7 +443,7 @@ export default function App() {
       title={selectedFund ? selectedFund.shortName : effectivePortfolio.name}
       subtitleTag={
         analytics && analytics.weightedOcf !== null
-          ? `TER ${formatWeightES(analytics.weightedOcf, 2)}`
+          ? `TER ${analytics.weightedOcfPartial ? "~" : ""}${formatWeightES(analytics.weightedOcf, 2)}`
           : undefined
       }
       showBack={Boolean(selectedFund)}
@@ -514,6 +579,9 @@ export default function App() {
           updateError={updateError}
           onSearchAssets={(q) => bridge.searchAssets(q)}
           onResolveAssetQuote={(sym) => bridge.resolveAssetQuote(sym)}
+          onLookupAssetTer={(sym, name, isin, instType) =>
+            bridge.lookupAssetTer(sym, name, isin, instType)
+          }
           onExportJson={(draft) => bridge.exportConfigFile(draft)}
           onImportJson={(raw) => bridge.importConfigJson(raw)}
           onCheckUpdate={() => handleCheckUpdate(false)}

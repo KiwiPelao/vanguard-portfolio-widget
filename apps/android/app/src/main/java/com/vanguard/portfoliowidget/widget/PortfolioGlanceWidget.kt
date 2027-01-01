@@ -20,6 +20,8 @@ import androidx.glance.appwidget.SizeMode
 import androidx.glance.appwidget.action.actionRunCallback
 import androidx.glance.appwidget.action.actionStartActivity
 import androidx.glance.appwidget.cornerRadius
+import androidx.glance.appwidget.lazy.LazyColumn
+import androidx.glance.appwidget.lazy.items
 import androidx.glance.appwidget.provideContent
 import androidx.glance.background
 import androidx.glance.layout.Alignment
@@ -81,7 +83,7 @@ class PortfolioGlanceWidget : GlanceAppWidget() {
                 isPositive = PortfolioAnalytics.isPositive(it.periodReturnPct),
             )
         }
-        val sparklines = analytics?.funds?.take(6)?.associate { f ->
+        val sparklines = analytics?.funds?.take(20)?.associate { f ->
             f.id to ChartBitmapRenderer.renderSparkline(
                 points = f.sparkline,
                 isPositive = f.periodReturnPct >= -0.0005,
@@ -124,6 +126,11 @@ class PortfolioGlanceWidget : GlanceAppWidget() {
         }
     }
 
+    private fun formatTerLabel(analytics: PortfolioSummaryAnalytics): String? =
+        analytics.weightedOcf?.let {
+            "TER ${if (analytics.weightedOcfPartial) "~" else ""}${Formatters.formatWeightES(it, 2)}"
+        }
+
     @Composable
     private fun EmptyWidgetCard(title: String, bg: Color, openIntent: Intent) {
         Column(
@@ -162,13 +169,14 @@ class PortfolioGlanceWidget : GlanceAppWidget() {
             Formatters.formatPercentES(analytics.periodReturnPct)
         }
         val primaryColor = if (showEur) TextPrimary else if (isPos) AppleGreen else AppleRed
+        val terLabel = formatTerLabel(analytics)
 
         Column(
             modifier = GlanceModifier
                 .fillMaxSize()
                 .background(bg)
                 .cornerRadius(22.dp)
-                .padding(horizontal = 14.dp, vertical = 12.dp),
+                .padding(horizontal = 14.dp, vertical = 10.dp),
         ) {
             Row(
                 modifier = GlanceModifier.fillMaxWidth(),
@@ -191,10 +199,11 @@ class PortfolioGlanceWidget : GlanceAppWidget() {
                 )
             }
 
-            Spacer(GlanceModifier.height(4.dp))
-
             Row(
-                modifier = GlanceModifier.fillMaxWidth().clickable(actionStartActivity(openIntent)),
+                modifier = GlanceModifier
+                    .fillMaxWidth()
+                    .padding(top = 4.dp, bottom = 4.dp)
+                    .clickable(actionStartActivity(openIntent)),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Column(modifier = GlanceModifier.defaultWeight()) {
@@ -204,13 +213,13 @@ class PortfolioGlanceWidget : GlanceAppWidget() {
                         maxLines = 1,
                     )
                     Text(
-                        text = "1D ${Formatters.formatPercentES(analytics.dailyReturnPct)} · ${Formatters.formatShortDateES(analytics.lastNavDate)}",
+                        text = "1D ${Formatters.formatPercentES(analytics.dailyReturnPct)} · ${terLabel ?: Formatters.formatShortDateES(analytics.lastNavDate)}",
                         style = TextStyle(color = ColorProvider(TextSecondary), fontSize = 10.sp),
                         maxLines = 1,
                     )
                 }
                 Box(
-                    modifier = GlanceModifier.width(120.dp).height(48.dp),
+                    modifier = GlanceModifier.width(120.dp).height(46.dp),
                     contentAlignment = Alignment.Center,
                 ) {
                     Image(
@@ -220,8 +229,6 @@ class PortfolioGlanceWidget : GlanceAppWidget() {
                     )
                 }
             }
-
-            Spacer(GlanceModifier.height(4.dp))
 
             RangeBar(ranges = listOf("1M", "YTD", "1A"), active = range)
         }
@@ -246,24 +253,38 @@ class PortfolioGlanceWidget : GlanceAppWidget() {
             Formatters.formatPercentES(analytics.periodReturnPct)
         }
         val primaryColor = if (showEur) TextPrimary else if (isPos) AppleGreen else AppleRed
+        val terLabel = formatTerLabel(analytics)
+        val firstId = analytics.funds.firstOrNull()?.id
 
+        // Exactly 5 direct children in root Column to stay strictly under Glance's 10-child cap.
         Column(
             modifier = GlanceModifier
                 .fillMaxSize()
                 .background(bg)
                 .cornerRadius(22.dp)
-                .padding(horizontal = 14.dp, vertical = 12.dp),
+                .padding(horizontal = 13.dp, vertical = 10.dp),
         ) {
+            // 1. Header with portfolio title, TER label, privacy toggle, and refresh
             Row(
                 modifier = GlanceModifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
                     text = title,
-                    modifier = GlanceModifier.defaultWeight().clickable(actionStartActivity(openIntent)),
-                    style = TextStyle(color = ColorProvider(TextPrimary), fontSize = 14.sp, fontWeight = FontWeight.Bold),
+                    modifier = GlanceModifier.clickable(actionStartActivity(openIntent)),
+                    style = TextStyle(color = ColorProvider(TextPrimary), fontSize = 13.sp, fontWeight = FontWeight.Bold),
                     maxLines = 1,
                 )
+                if (terLabel != null) {
+                    Text(
+                        text = " · $terLabel",
+                        modifier = GlanceModifier.defaultWeight().clickable(actionStartActivity(openIntent)),
+                        style = TextStyle(color = ColorProvider(TextSecondary), fontSize = 9.5.sp, fontWeight = FontWeight.Medium),
+                        maxLines = 1,
+                    )
+                } else {
+                    Spacer(GlanceModifier.defaultWeight())
+                }
                 ActionPill(
                     label = if (showEur) "€" else "%",
                     onClick = actionRunCallback<TogglePrivacyAction>(),
@@ -275,16 +296,18 @@ class PortfolioGlanceWidget : GlanceAppWidget() {
                 )
             }
 
-            Spacer(GlanceModifier.height(4.dp))
-
+            // 2. Hero KPI + 1D return
             Row(
-                modifier = GlanceModifier.fillMaxWidth().clickable(actionStartActivity(openIntent)),
+                modifier = GlanceModifier
+                    .fillMaxWidth()
+                    .padding(top = 2.dp)
+                    .clickable(actionStartActivity(openIntent)),
                 verticalAlignment = Alignment.Bottom,
             ) {
                 Text(
                     text = primaryText,
                     modifier = GlanceModifier.defaultWeight(),
-                    style = TextStyle(color = ColorProvider(primaryColor), fontSize = 26.sp, fontWeight = FontWeight.Bold),
+                    style = TextStyle(color = ColorProvider(primaryColor), fontSize = 24.sp, fontWeight = FontWeight.Bold),
                     maxLines = 1,
                 )
                 Text(
@@ -297,31 +320,37 @@ class PortfolioGlanceWidget : GlanceAppWidget() {
                 )
             }
 
-            Spacer(GlanceModifier.height(4.dp))
-
+            // 3. Hero chart (compact height so 5-6 funds fit immediately below)
             Image(
                 provider = ImageProvider(heroBitmap),
                 contentDescription = "Evolución $title",
-                modifier = GlanceModifier.fillMaxWidth().height(72.dp).clickable(actionStartActivity(openIntent)),
+                modifier = GlanceModifier
+                    .fillMaxWidth()
+                    .height(52.dp)
+                    .padding(top = 2.dp)
+                    .clickable(actionStartActivity(openIntent)),
             )
 
-            Spacer(GlanceModifier.height(4.dp))
-            RangeBar(ranges = listOf("1M", "YTD", "1A", "3A"), active = range)
-            Spacer(GlanceModifier.height(6.dp))
-
-            val shown = analytics.funds.take(6)
-            shown.forEachIndexed { idx, f ->
-                if (idx > 0) {
-                    Box(modifier = GlanceModifier.fillMaxWidth().height(1.dp).background(DividerColor)) {}
-                }
-                FundRow(fund = f, showEur = showEur, spark = sparklines[f.id], openIntent = openIntent)
+            // 4. Timeframe bar
+            Box(modifier = GlanceModifier.fillMaxWidth().padding(top = 3.dp, bottom = 4.dp)) {
+                RangeBar(ranges = listOf("1M", "YTD", "1A", "3A"), active = range)
             }
-            if (analytics.funds.size > 6) {
-                Spacer(GlanceModifier.height(2.dp))
-                Text(
-                    text = "+${analytics.funds.size - 6} activo(s) más en la app",
-                    style = TextStyle(color = ColorProvider(TextSecondary), fontSize = 9.sp),
-                )
+
+            // 5. Native scrollable fund list (all funds sorted by target weight descending)
+            LazyColumn(
+                modifier = GlanceModifier.fillMaxWidth().defaultWeight(),
+            ) {
+                items(
+                    items = analytics.funds,
+                    itemId = { (it.id.hashCode().toLong() and 0x7FFFFFFFL) + 1L },
+                ) { f ->
+                    Column(modifier = GlanceModifier.fillMaxWidth()) {
+                        if (f.id != firstId) {
+                            Box(modifier = GlanceModifier.fillMaxWidth().height(1.dp).background(DividerColor)) {}
+                        }
+                        FundRow(fund = f, showEur = showEur, spark = sparklines[f.id], openIntent = openIntent)
+                    }
+                }
             }
         }
     }
@@ -343,7 +372,7 @@ class PortfolioGlanceWidget : GlanceAppWidget() {
         Row(
             modifier = GlanceModifier
                 .fillMaxWidth()
-                .padding(vertical = 4.dp)
+                .padding(vertical = 3.dp)
                 .clickable(actionStartActivity(openIntent)),
             verticalAlignment = Alignment.CenterVertically,
         ) {
@@ -355,7 +384,7 @@ class PortfolioGlanceWidget : GlanceAppWidget() {
                 )
                 Text(
                     text = fund.category,
-                    style = TextStyle(color = ColorProvider(TextSecondary), fontSize = 9.sp),
+                    style = TextStyle(color = ColorProvider(TextSecondary), fontSize = 8.5.sp),
                     maxLines = 1,
                 )
             }
@@ -363,14 +392,14 @@ class PortfolioGlanceWidget : GlanceAppWidget() {
                 Image(
                     provider = ImageProvider(spark),
                     contentDescription = fund.shortName,
-                    modifier = GlanceModifier.width(52.dp).height(20.dp),
+                    modifier = GlanceModifier.width(48.dp).height(18.dp),
                 )
-                Spacer(GlanceModifier.width(6.dp))
+                Spacer(GlanceModifier.width(5.dp))
             }
             Column(horizontalAlignment = Alignment.End) {
                 Text(
                     text = rightTop,
-                    style = TextStyle(color = ColorProvider(TextPrimary), fontSize = 11.sp, fontWeight = FontWeight.Bold),
+                    style = TextStyle(color = ColorProvider(TextPrimary), fontSize = 10.5.sp, fontWeight = FontWeight.Bold),
                     maxLines = 1,
                 )
                 Box(
@@ -381,7 +410,7 @@ class PortfolioGlanceWidget : GlanceAppWidget() {
                 ) {
                     Text(
                         text = Formatters.formatPercentES(fund.periodReturnPct),
-                        style = TextStyle(color = ColorProvider(TextPrimary), fontSize = 9.sp, fontWeight = FontWeight.Bold),
+                        style = TextStyle(color = ColorProvider(TextPrimary), fontSize = 8.5.sp, fontWeight = FontWeight.Bold),
                         maxLines = 1,
                     )
                 }

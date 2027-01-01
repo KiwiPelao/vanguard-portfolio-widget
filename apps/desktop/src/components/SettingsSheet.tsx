@@ -7,6 +7,7 @@ import {
   formatEurES,
   formatFullDateES,
   normalizeWeights,
+  sortHoldingsByWeight,
   type AssetHoldingConfig,
   type DisplayMode,
   type PortfolioConfigV2,
@@ -15,6 +16,8 @@ import {
   type WindowMode,
 } from "@portfolio/core";
 import type {
+  AssetQuoteMeta,
+  AssetTerLookup,
   DriveSyncStatus,
   UpdateInfo,
   UpdateProgress,
@@ -44,16 +47,13 @@ interface SettingsSheetProps {
   updateProgress: UpdateProgress | null;
   updateError: string | null;
   onSearchAssets: (query: string) => Promise<YahooSearchHit[]>;
-  onResolveAssetQuote: (symbol: string) => Promise<{
-    symbol: string;
-    name: string;
-    shortName: string;
-    currency: string;
-    exchange: string;
-    instrumentType: string;
-    latestPriceNative: number;
-    latestPriceEur: number;
-  }>;
+  onResolveAssetQuote: (symbol: string) => Promise<AssetQuoteMeta>;
+  onLookupAssetTer: (
+    symbol: string,
+    name?: string,
+    isin?: string | null,
+    instrumentType?: string,
+  ) => Promise<AssetTerLookup>;
   onExportJson: (draft: PortfolioConfigV2) => Promise<string>;
   onImportJson: (rawJson: string) => Promise<PortfolioConfigV2>;
   onCheckUpdate: () => Promise<void>;
@@ -73,7 +73,7 @@ function cloneConfigV2(cfg: PortfolioConfigV2): PortfolioConfigV2 {
     portfolios: cfg.portfolios.map((p) => ({
       ...p,
       contributions: { ...p.contributions },
-      funds: p.funds.map((f) => ({ ...f })),
+      funds: sortHoldingsByWeight(p.funds.map((f) => ({ ...f }))),
     })),
   };
 }
@@ -92,6 +92,7 @@ export function SettingsSheet({
   updateError,
   onSearchAssets,
   onResolveAssetQuote,
+  onLookupAssetTer,
   onExportJson,
   onImportJson,
   onCheckUpdate,
@@ -122,12 +123,13 @@ export function SettingsSheet({
   const [newPfName, setNewPfName] = useState("");
   const [newPfTemplate, setNewPfTemplate] = useState<"vanguard" | "empty">("vanguard");
 
-  // Asset search state
+  // Asset search & TER lookup state
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [searchResults, setSearchResults] = useState<YahooSearchHit[]>([]);
   const [searchBusy, setSearchBusy] = useState(false);
   const [addingSymbol, setAddingSymbol] = useState<string | null>(null);
+  const [terBusy, setTerBusy] = useState(false);
 
   // Drive OAuth credentials state (collapsed when build has embedded OAuth)
   const [clientId, setClientId] = useState(driveStatus.clientId);
@@ -182,8 +184,28 @@ export function SettingsSheet({
     }));
   };
 
-  const updateFundField = (idx: number, field: "targetWeight" | "shares", rawVal: string) => {
-    const num = Number.parseFloat(rawVal.replace(",", "."));
+  const updateFundField = (idx: number, field: "targetWeight" | "shares" | "ocf", rawVal: string) => {
+    const trimmed = rawVal.trim();
+    if (field === "ocf") {
+      if (trimmed === "") {
+        updateActivePortfolio((p) => ({
+          ...p,
+          funds: p.funds.map((f, i) => (i === idx ? { ...f, ocf: null } : f)),
+        }));
+        return;
+      }
+      const num = Number.parseFloat(trimmed.replace(",", "."));
+      const safePct = Number.isFinite(num) && num >= 0 && num <= 15 ? num : 0;
+      updateActivePortfolio((p) => ({
+        ...p,
+        funds: p.funds.map((f, i) =>
+          i === idx ? { ...f, ocf: Number((safePct / 100).toFixed(5)) } : f,
+        ),
+      }));
+      return;
+    }
+
+    const num = Number.parseFloat(trimmed.replace(",", "."));
     const safe = Number.isFinite(num) && num >= 0 ? num : 0;
 
     if (field === "shares") {
@@ -211,7 +233,7 @@ export function SettingsSheet({
     if (activePf.funds.length <= 1) return;
     updateActivePortfolio((p) => {
       const remaining = p.funds.filter((_, i) => i !== idx);
-      const normalized = normalizeWeights(remaining);
+      const normalized = sortHoldingsByWeight(normalizeWeights(remaining));
       const nextFunds =
         autoDistribute && p.contributions.totalContributedEur > 0
           ? distributeSharesByWeights(p.contributions.totalContributedEur, normalized, localNavs)
@@ -224,7 +246,7 @@ export function SettingsSheet({
     setAutoDistribute(true);
     setErrorMsg(null);
     updateActivePortfolio((p) => {
-      const normalized = normalizeWeights(p.funds);
+      const normalized = sortHoldingsByWeight(normalizeWeights(p.funds));
       return {
         ...p,
         funds: distributeSharesByWeights(p.contributions.totalContributedEur, normalized, localNavs),
@@ -238,7 +260,7 @@ export function SettingsSheet({
 
   const handleNormalize = () => {
     updateActivePortfolio((p) => {
-      const normalized = normalizeWeights(p.funds);
+      const normalized = sortHoldingsByWeight(normalizeWeights(p.funds));
       return {
         ...p,
         funds:
@@ -257,6 +279,54 @@ export function SettingsSheet({
       funds: p.funds.map((f) => ({ ...f, shares: 0 })),
     }));
     setNotice("Posiciones borradas en esta cartera.");
+  };
+
+  const handleDetectMissingTers = async () => {
+    const missing = activePf.funds.filter((f) => f.ocf === null || f.ocf === undefined);
+    if (missing.length === 0) return;
+    setTerBusy(true);
+    setErrorMsg(null);
+    setNotice(null);
+    let foundCount = 0;
+    try {
+      const patches = new Map<string, AssetTerLookup>();
+      for (const f of missing) {
+        const res = await onLookupAssetTer(
+          f.symbol,
+          f.name || f.shortName,
+          f.isin ?? null,
+          f.category.toUpperCase() === "EQUITY" ? "EQUITY" : undefined,
+        );
+        if (res.ocf !== null && Number.isFinite(res.ocf)) {
+          patches.set(f.id, res);
+          foundCount++;
+        }
+      }
+      if (patches.size > 0) {
+        updateActivePortfolio((p) => ({
+          ...p,
+          funds: p.funds.map((f) => {
+            const hit = patches.get(f.id);
+            if (!hit) return f;
+            return {
+              ...f,
+              ocf: hit.ocf,
+              isin: f.isin ?? hit.isin ?? null,
+              ftSymbol: f.ftSymbol ?? hit.ftSymbol ?? null,
+            };
+          }),
+        }));
+      }
+      setNotice(
+        foundCount > 0
+          ? `TER detectado en ${foundCount}/${missing.length} activo(s).`
+          : "No se pudo autodetectar el TER. Puedes editarlo manualmente.",
+      );
+    } catch (e) {
+      setErrorMsg(e instanceof Error ? e.message : "Error detectando TER.");
+    } finally {
+      setTerBusy(false);
+    }
   };
 
   const handleCreatePortfolio = () => {
@@ -321,11 +391,12 @@ export function SettingsSheet({
       const isinMatch = /^[A-Z]{2}[A-Z0-9]{9}[0-9]$/.test(searchQuery.trim().toUpperCase())
         ? searchQuery.trim().toUpperCase()
         : null;
+      const resolvedIsin = isinMatch ?? meta.isin ?? null;
       const newHolding: AssetHoldingConfig = {
-        id: isinMatch ?? meta.symbol,
+        id: resolvedIsin ?? meta.symbol,
         symbol: meta.symbol,
-        isin: isinMatch,
-        ftSymbol: isinMatch ? `${isinMatch}:EUR` : null,
+        isin: resolvedIsin,
+        ftSymbol: meta.ftSymbol ?? (resolvedIsin ? `${resolvedIsin}:EUR` : null),
         name: meta.name,
         shortName:
           meta.shortName && meta.shortName.length <= 28
@@ -333,7 +404,7 @@ export function SettingsSheet({
             : hit.shortName || meta.symbol,
         category: hit.quoteType === "MUTUALFUND" ? "Fondo" : hit.quoteType || "Activo",
         currency: meta.currency || "EUR",
-        ocf: null,
+        ocf: meta.ocf ?? null,
         targetWeight: activePf.funds.length === 0 ? 1 : 0,
         shares: 0,
       };
@@ -348,10 +419,14 @@ export function SettingsSheet({
         ...p,
         funds: [...p.funds, newHolding],
       }));
+      const terNote =
+        typeof newHolding.ocf === "number"
+          ? ` · TER ${(newHolding.ocf * 100).toFixed(2).replace(".", ",")}%`
+          : "";
       setNotice(
         `Añadido ${newHolding.shortName} (${meta.currency}${
           meta.currency.toUpperCase() !== "EUR" ? " → EUR" : ""
-        }). Ajusta su peso % o pulsa «Normalizar».`,
+        }${terNote}). Ajusta su peso % o pulsa «Normalizar».`,
       );
       setSearchResults([]);
       setSearchQuery("");
@@ -372,7 +447,7 @@ export function SettingsSheet({
     setErrorMsg(null);
     try {
       const normalizedPortfolios = draft.portfolios.map((p) => {
-        const normalized = normalizeWeights(p.funds);
+        const normalized = sortHoldingsByWeight(normalizeWeights(p.funds));
         const funds =
           p.id === activePf.id && autoDistribute && p.contributions.totalContributedEur > 0
             ? distributeSharesByWeights(p.contributions.totalContributedEur, normalized, localNavs)
@@ -619,59 +694,83 @@ export function SettingsSheet({
                   </span>
                 </div>
 
-                {activePf.funds.length > 0 && (
-                  <div className="holding-cols-head-v2">
-                    <span>Activo</span>
-                    <span>Peso %</span>
-                    <span>Pos. €</span>
-                    <span>Particip.</span>
-                    <span />
-                  </div>
-                )}
-
                 {activePf.funds.map((f, idx) => {
                   const nav = navForHolding(f);
                   const positionEur = f.shares * nav;
-                  const fxNote = f.currency && f.currency.toUpperCase() !== "EUR" ? ` · ${f.currency}→€` : "";
+                  const fxNote =
+                    f.currency && f.currency.toUpperCase() !== "EUR" ? ` · ${f.currency}→€` : "";
+                  const posNote = positionEur > 0 ? ` · ${formatEurES(positionEur, { decimals: 0 })}` : "";
+                  const terPctValue =
+                    f.ocf !== null && f.ocf !== undefined && Number.isFinite(f.ocf)
+                      ? Number((f.ocf * 100).toFixed(3))
+                      : "";
                   return (
-                    <div key={f.id} className="holding-edit-row-v2">
-                      <div style={{ minWidth: 0 }}>
-                        <div className="name">{f.shortName}</div>
-                        <div className="mini-label">{f.category}{fxNote}</div>
+                    <div key={f.id} className="holding-card-v2">
+                      <div className="holding-card-top">
+                        <div style={{ minWidth: 0 }}>
+                          <div className="name">{f.shortName}</div>
+                          <div className="mini-label num">
+                            {f.category}
+                            {fxNote}
+                            {posNote}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          className="row-del-btn"
+                          disabled={activePf.funds.length <= 1}
+                          onClick={() => handleRemoveFund(idx)}
+                          title={`Quitar ${f.shortName}`}
+                          aria-label={`Quitar ${f.shortName}`}
+                        >
+                          ×
+                        </button>
                       </div>
-                      <input
-                        type="number"
-                        min="0"
-                        max="100"
-                        step="0.1"
-                        className="field-input compact num"
-                        aria-label={`Peso objetivo ${f.shortName}`}
-                        value={Number((f.targetWeight * 100).toFixed(2))}
-                        onChange={(e) => updateFundField(idx, "targetWeight", e.target.value)}
-                      />
-                      <span className="holding-pos-eur num">
-                        {positionEur > 0 ? formatEurES(positionEur, { decimals: 0 }) : "—"}
-                      </span>
-                      <input
-                        type="number"
-                        min="0"
-                        step="any"
-                        className="field-input compact num"
-                        aria-label={`Participaciones ${f.shortName}`}
-                        value={f.shares === 0 ? "" : Number(f.shares.toFixed(4))}
-                        placeholder="0"
-                        onChange={(e) => updateFundField(idx, "shares", e.target.value)}
-                      />
-                      <button
-                        type="button"
-                        className="row-del-btn"
-                        disabled={activePf.funds.length <= 1}
-                        onClick={() => handleRemoveFund(idx)}
-                        title={`Quitar ${f.shortName}`}
-                        aria-label={`Quitar ${f.shortName}`}
-                      >
-                        ×
-                      </button>
+                      <div className="holding-card-fields">
+                        <div className="holding-field-box">
+                          <label htmlFor={`w-${f.id}`}>Peso %</label>
+                          <input
+                            id={`w-${f.id}`}
+                            type="number"
+                            min="0"
+                            max="100"
+                            step="0.1"
+                            className="field-input compact num"
+                            aria-label={`Peso objetivo ${f.shortName}`}
+                            value={Number((f.targetWeight * 100).toFixed(2))}
+                            onChange={(e) => updateFundField(idx, "targetWeight", e.target.value)}
+                          />
+                        </div>
+                        <div className="holding-field-box">
+                          <label htmlFor={`s-${f.id}`}>Particip.</label>
+                          <input
+                            id={`s-${f.id}`}
+                            type="number"
+                            min="0"
+                            step="any"
+                            className="field-input compact num"
+                            aria-label={`Participaciones ${f.shortName}`}
+                            value={f.shares === 0 ? "" : Number(f.shares.toFixed(4))}
+                            placeholder="0"
+                            onChange={(e) => updateFundField(idx, "shares", e.target.value)}
+                          />
+                        </div>
+                        <div className="holding-field-box">
+                          <label htmlFor={`ter-${f.id}`}>TER %</label>
+                          <input
+                            id={`ter-${f.id}`}
+                            type="number"
+                            min="0"
+                            max="15"
+                            step="0.01"
+                            className="field-input compact num"
+                            aria-label={`TER ${f.shortName}`}
+                            value={terPctValue}
+                            placeholder="auto"
+                            onChange={(e) => updateFundField(idx, "ocf", e.target.value)}
+                          />
+                        </div>
+                      </div>
                     </div>
                   );
                 })}
@@ -685,6 +784,16 @@ export function SettingsSheet({
                 >
                   + Añadir fondo / ETF
                 </button>
+                {activePf.funds.some((f) => f.ocf === null || f.ocf === undefined) && (
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    disabled={terBusy}
+                    onClick={() => void handleDetectMissingTers()}
+                  >
+                    {terBusy ? "Detectando TER…" : "Detectar TER"}
+                  </button>
+                )}
                 {!weightsValid && activePf.funds.length > 0 && (
                   <button type="button" className="btn-secondary" onClick={handleNormalize}>
                     Normalizar 100%

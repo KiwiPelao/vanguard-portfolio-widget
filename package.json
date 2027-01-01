@@ -1,6 +1,6 @@
 {
   "name": "vanguard-portfolio-widget",
-  "version": "1.3.0",
+  "version": "1.4.0",
   "private": true,
   "description": "Minimalist Apple Stocks-style Vanguard portfolio desktop widget (Windows 11 / Tauri v2) sharing schema v1 with Android (Phase 2).",
   "workspaces": [

@@ -177,7 +177,7 @@ fun PortfolioScreen(
                         if (analytics?.weightedOcf != null) {
                             Spacer(Modifier.width(8.dp))
                             Text(
-                                text = "TER ${Formatters.formatWeightES(analytics.weightedOcf, 2)}",
+                                text = "TER ${if (analytics.weightedOcfPartial) "~" else ""}${Formatters.formatWeightES(analytics.weightedOcf, 2)}",
                                 color = OledColors.TextSecondary,
                                 fontSize = 11.sp,
                             )

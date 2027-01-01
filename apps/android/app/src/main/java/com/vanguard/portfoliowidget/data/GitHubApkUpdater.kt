@@ -2,7 +2,7 @@ package com.vanguard.portfoliowidget.data
 
 import android.content.Context
 import android.content.Intent
-import androidx.core.content.FileProvider
+import android.net.Uri
 import com.vanguard.portfoliowidget.BuildConfig
 import com.vanguard.portfoliowidget.domain.AppJson
 import kotlinx.coroutines.Dispatchers
@@ -14,7 +14,6 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.OkHttpClient
 import okhttp3.Request
-import java.io.File
 import java.util.concurrent.TimeUnit
 
 data class AndroidUpdateInfo(
@@ -92,47 +91,10 @@ class GitHubApkUpdater(private val context: Context) {
         }
     }
 
-    suspend fun downloadAndLaunchInstaller(
-        downloadUrl: String,
-        onProgress: (downloadedBytes: Long, totalBytes: Long) -> Unit,
-    ) = withContext(Dispatchers.IO) {
-        val updatesDir = File(context.cacheDir, "updates").apply { mkdirs() }
-        val apkFile = File(updatesDir, "vanguard-update.apk")
-
-        val req = Request.Builder()
-            .url(downloadUrl)
-            .header("User-Agent", "VanguardPortfolioWidget-Android/${BuildConfig.VERSION_NAME}")
-            .build()
-        client.newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) {
-                throw IllegalStateException("Error descargando APK (HTTP ${resp.code})")
-            }
-            val body = resp.body ?: throw IllegalStateException("APK vacío.")
-            val total = body.contentLength()
-            var downloaded = 0L
-            body.byteStream().use { input ->
-                apkFile.outputStream().use { output ->
-                    val buf = ByteArray(16 * 1024)
-                    while (true) {
-                        val read = input.read(buf)
-                        if (read <= 0) break
-                        output.write(buf, 0, read)
-                        downloaded += read
-                        onProgress(downloaded, total)
-                    }
-                }
-            }
+    fun openDownloadInBrowser(downloadUrl: String) {
+        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(downloadUrl)).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
-
-        val uri = FileProvider.getUriForFile(
-            context,
-            "${BuildConfig.APPLICATION_ID}.fileprovider",
-            apkFile,
-        )
-        val installIntent = Intent(Intent.ACTION_VIEW).apply {
-            setDataAndType(uri, "application/vnd.android.package-archive")
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        }
-        context.startActivity(installIntent)
+        context.startActivity(intent)
     }
 }

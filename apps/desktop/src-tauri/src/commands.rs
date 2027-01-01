@@ -11,8 +11,8 @@ use widget_core::market_data::{
     fetch_assets_in_eur, resolve_asset_quote as fetch_asset_quote_meta, search_yahoo_assets,
 };
 use widget_core::types::{
-    parse_or_migrate_config, AssetQuoteMeta, DriveSyncStatus, NavCacheFile, NavFetchResult,
-    PortfolioConfigV2, YahooSearchHit,
+    parse_or_migrate_config, AssetQuoteMeta, AssetTerLookup, DriveSyncStatus, NavCacheFile,
+    NavFetchResult, PortfolioConfigV2, YahooSearchHit,
 };
 
 pub struct AppState {
@@ -94,6 +94,22 @@ pub async fn resolve_asset_quote(symbol: String) -> Result<AssetQuoteMeta, Strin
     fetch_asset_quote_meta(&symbol)
         .await
         .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn lookup_asset_ter(
+    symbol: String,
+    name: Option<String>,
+    isin: Option<String>,
+    instrument_type: Option<String>,
+) -> Result<AssetTerLookup, String> {
+    Ok(widget_core::market_data::lookup_asset_ter(
+        &symbol,
+        name.as_deref().unwrap_or(""),
+        isin.as_deref(),
+        instrument_type.as_deref(),
+    )
+    .await)
 }
 
 #[tauri::command]

@@ -14,6 +14,7 @@ import com.vanguard.portfoliowidget.data.PortfolioRepository
 import com.vanguard.portfoliowidget.data.YahooFinanceClient
 import com.vanguard.portfoliowidget.domain.ALL_PORTFOLIOS_ID
 import com.vanguard.portfoliowidget.domain.AssetQuoteMeta
+import com.vanguard.portfoliowidget.domain.AssetTerLookup
 import com.vanguard.portfoliowidget.domain.FundNavSeries
 import com.vanguard.portfoliowidget.domain.PortfolioAnalytics
 import com.vanguard.portfoliowidget.domain.PortfolioConfigV2
@@ -36,10 +37,8 @@ data class DriveUiState(
 )
 
 data class UpdateUiState(
-    val status: String = "idle", // idle | checking | available | up-to-date | downloading | error
+    val status: String = "idle", // idle | checking | available | up-to-date | error
     val info: AndroidUpdateInfo? = null,
-    val downloadedBytes: Long = 0L,
-    val totalBytes: Long = -1L,
     val error: String? = null,
 )
 
@@ -102,6 +101,56 @@ class PortfolioViewModel(application: Application) : AndroidViewModel(applicatio
             }
             refreshMarketData(forceRefresh = false, overrideConfig = cfg)
             checkForUpdates(silent = true)
+            backfillMissingTers(cfg)
+        }
+    }
+
+    private fun backfillMissingTers(cfg: PortfolioConfigV2) {
+        val missing = LinkedHashMap<String, Triple<String, String, Pair<String?, String?>>>()
+        for (p in cfg.portfolios) {
+            for (f in p.funds) {
+                if (f.ocf == null) {
+                    val inst = if (f.category.equals("EQUITY", ignoreCase = true)) "EQUITY" else null
+                    missing[f.symbol.uppercase()] = Triple(f.symbol, f.name.ifBlank { f.shortName }, f.isin to inst)
+                }
+            }
+        }
+        if (missing.isEmpty()) return
+        viewModelScope.launch {
+            val found = mutableMapOf<String, AssetTerLookup>()
+            for ((key, item) in missing) {
+                val (sym, name, extra) = item
+                val res = runCatching {
+                    YahooFinanceClient.lookupAssetTer(sym, name, extra.first, extra.second)
+                }.getOrNull()
+                if (res?.ocf != null && res.ocf.isFinite()) {
+                    found[key] = res
+                }
+            }
+            if (found.isEmpty()) return@launch
+            var changed = false
+            val current = _state.value.config
+            val patched = current.copy(
+                portfolios = current.portfolios.map { p ->
+                    p.copy(
+                        funds = p.funds.map { f ->
+                            if (f.ocf != null) return@map f
+                            val hit = found[f.symbol.uppercase()] ?: return@map f
+                            changed = true
+                            f.copy(
+                                ocf = hit.ocf,
+                                isin = f.isin ?: hit.isin,
+                                ftSymbol = f.ftSymbol ?: hit.ftSymbol,
+                            )
+                        },
+                    )
+                },
+            )
+            if (changed) {
+                val saved = repo.saveConfig(patched, notifyWidgets = true)
+                _state.update { it.copy(config = saved) }
+                recomputeAnalytics()
+            }
         }
     }
 
@@ -181,7 +230,12 @@ class PortfolioViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun saveConfig(next: PortfolioConfigV2) {
         viewModelScope.launch {
-            val saved = repo.saveConfig(next)
+            val sortedConfig = next.copy(
+                portfolios = next.portfolios.map { p ->
+                    p.copy(funds = PortfolioAnalytics.sortHoldingsByWeight(p.funds))
+                },
+            )
+            val saved = repo.saveConfig(sortedConfig)
             val eff = PortfolioAnalytics.resolveEffectivePortfolio(saved)
             val hasShares = eff.entry.funds.any { it.shares > 0.0 }
             val nextMode = if (saved.display.defaultMode == "eur" && hasShares) "eur" else "percent"
@@ -210,6 +264,13 @@ class PortfolioViewModel(application: Application) : AndroidViewModel(applicatio
 
     suspend fun resolveAssetQuote(symbol: String): AssetQuoteMeta =
         YahooFinanceClient.resolveAssetQuote(symbol)
+
+    suspend fun lookupAssetTer(
+        symbol: String,
+        name: String,
+        isin: String?,
+        instrumentType: String?,
+    ): AssetTerLookup = YahooFinanceClient.lookupAssetTer(symbol, name, isin, instrumentType)
 
     suspend fun exportConfigJson(): String = repo.exportConfigJson()
 
@@ -327,25 +388,14 @@ class PortfolioViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
-    fun downloadAndInstallUpdate() {
+    fun openUpdateInBrowser() {
         val url = _state.value.update.info?.apkDownloadUrl ?: return
-        viewModelScope.launch {
-            _state.update {
-                it.copy(update = it.update.copy(status = "downloading", downloadedBytes = 0L, totalBytes = -1L, error = null))
-            }
-            try {
-                apkUpdater.downloadAndLaunchInstaller(url) { dl, total ->
-                    _state.update {
-                        it.copy(update = it.update.copy(downloadedBytes = dl, totalBytes = total))
-                    }
-                }
-                _state.update { it.copy(update = it.update.copy(status = "available")) }
-            } catch (e: Exception) {
+        runCatching { apkUpdater.openDownloadInBrowser(url) }
+            .onFailure { e ->
                 _state.update {
-                    it.copy(update = it.update.copy(status = "error", error = e.message ?: "No se pudo descargar el APK."))
+                    it.copy(update = it.update.copy(status = "error", error = e.message ?: "No se pudo abrir la descarga."))
                 }
             }
-        }
     }
 
     fun latestNavMap(): Map<String, Double> {
