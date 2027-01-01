@@ -401,7 +401,7 @@ object YahooFinanceClient {
     private val trRegex = Regex("""<tr[^>]*>(.*?)</tr>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
     private val cellRegex = Regex("""<t[hd][^>]*>(.*?)</t[hd]>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
     private val tableRegex = Regex("""<table[^>]*>(.*?)</table>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
-    private val holdingTickerRegex = Regex("""\s+[A-Z0-9.]{1,8}:[A-Z]{2,5}$""")
+    private val holdingTickerRegex = Regex("""\s+(?:[A-Z0-9.]{1,8}\s+[A-Z0-9]|[A-Z0-9.]{1,8}):[A-Z]{2,5}$""")
     private val weightingsRegex = Regex("""weightings""", RegexOption.IGNORE_CASE)
     private val top10HeadingRegex = Regex("""top 10 holdings""", RegexOption.IGNORE_CASE)
 
