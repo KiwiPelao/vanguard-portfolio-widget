@@ -3,7 +3,7 @@
 Widget minimalista estilo **Apple Stocks** sobre fondo negro puro OLED (`#000000`) para seguir tu cartera (o múltiples carteras) de fondos indexados **Vanguard**, ETFs o acciones en **EUR**.
 
 - **Escritorio Windows 11 (`v1.4.0`):** Tauri v2 + WebView2 + React 19 + TypeScript + Rust, con auto-actualizador oficial **Ed25519** (`latest.json`).
-- **Móvil Android (`v1.1.0`):** Kotlin + **Jetpack Glance `1.1.1`** (widgets adaptativos `4×2` y `4×4` con `LazyColumn` para mostrar todos los fondos) + Jetpack Compose Material 3 OLED + WorkManager, APK firmado en GitHub Releases **sin permiso `REQUEST_INSTALL_PACKAGES`**.
+- **Móvil Android (`v1.2.0`):** Kotlin + **Jetpack Glance `1.1.1`** (estado reactivo `PreferencesGlanceStateDefinition`, `SizeMode.Exact`, 4 formatos en el selector: `2×1`, `2×2`, `4×2` y `4×4`, redimensionables libremente con `LazyColumn` para mostrar todos los fondos) + Jetpack Compose Material 3 OLED + WorkManager, APK firmado en GitHub Releases **sin permiso `REQUEST_INSTALL_PACKAGES`**.
 
 ## Cartera Modelo Inicial (5 Fondos Vanguard Institutional Plus EUR Acc)
 
@@ -24,7 +24,7 @@ Widget minimalista estilo **Apple Stocks** sobre fondo negro puro OLED (`#000000
 - **Google Drive privado por usuario (`appDataFolder`):** Cada familiar inicia sesión con su propia cuenta de Google en un espacio oculto y aislado. Nadie ve los datos de los demás.
 - **Exportar / Importar JSON:** Copia local o transferencia directa entre Windows y Android sin necesidad de nube.
 - **Ocultado automático:** Los fondos con `0%` y `0` participaciones se ocultan en la vista principal y siguen editables en Ajustes.
-- **Widgets Android independientes (`LazyColumn`):** Al añadir un widget (`4×2` Compacto o `4×4` Completo) puedes fijarlo a cualquier cartera o a *Todas las carteras*; muestra el TER y todos los fondos de un vistazo (con scroll nativo si hay más de 5–6).
+- **Widgets Android independientes (`2×1`, `2×2`, `4×2`, `4×4` + `LazyColumn`):** Estado reactivo real (`% ↔ €`, periodo `1M/YTD/1A/3A` y refresco sin congelarse tras el primer toque), 6 diseños adaptativos al redimensionar (incluidos formatos estrechos y cortos como `2×1` y `2×2`), fijación independiente por cartera o *Todas las carteras*, TER y lista completa de fondos con scroll nativo.
 
 ## Estructura del Monorepo
 

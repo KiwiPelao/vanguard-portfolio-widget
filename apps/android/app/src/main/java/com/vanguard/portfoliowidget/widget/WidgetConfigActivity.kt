@@ -94,18 +94,22 @@ class WidgetConfigActivity : ComponentActivity() {
                                 .background(Color(0xFF141416))
                                 .clickable {
                                     scope.launch {
-                                        repo.saveWidgetBinding(
-                                            appWidgetId,
-                                            WidgetBinding(
-                                                portfolioId = id,
-                                                range = cfg.display.defaultRange,
-                                                mode = cfg.display.defaultMode,
-                                            ),
+                                        val binding = WidgetBinding(
+                                            portfolioId = id,
+                                            range = cfg.display.defaultRange,
+                                            mode = cfg.display.defaultMode,
                                         )
+                                        repo.saveWidgetBinding(appWidgetId, binding)
                                         val mgr = GlanceAppWidgetManager(this@WidgetConfigActivity)
                                         runCatching {
                                             val gId = mgr.getGlanceIdBy(appWidgetId)
-                                            PortfolioGlanceWidget().update(this@WidgetConfigActivity, gId)
+                                            WidgetUpdater.pushWidgetBinding(
+                                                context = this@WidgetConfigActivity,
+                                                appWidgetId = appWidgetId,
+                                                glanceId = gId,
+                                                binding = binding,
+                                                bumpDataRev = true,
+                                            )
                                         }
                                         RefreshWorker.schedule(this@WidgetConfigActivity)
                                         val resultValue = Intent().putExtra(

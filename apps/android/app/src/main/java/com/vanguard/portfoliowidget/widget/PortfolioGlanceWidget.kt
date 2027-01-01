@@ -1,12 +1,13 @@
 package com.vanguard.portfoliowidget.widget
 
+import android.appwidget.AppWidgetManager
 import android.content.Context
 import android.content.Intent
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.datastore.preferences.core.Preferences
 import androidx.glance.GlanceId
 import androidx.glance.GlanceModifier
 import androidx.glance.Image
@@ -24,6 +25,7 @@ import androidx.glance.appwidget.lazy.LazyColumn
 import androidx.glance.appwidget.lazy.items
 import androidx.glance.appwidget.provideContent
 import androidx.glance.background
+import androidx.glance.currentState
 import androidx.glance.layout.Alignment
 import androidx.glance.layout.Box
 import androidx.glance.layout.Column
@@ -34,6 +36,8 @@ import androidx.glance.layout.fillMaxWidth
 import androidx.glance.layout.height
 import androidx.glance.layout.padding
 import androidx.glance.layout.width
+import androidx.glance.state.GlanceStateDefinition
+import androidx.glance.state.PreferencesGlanceStateDefinition
 import androidx.glance.text.FontWeight
 import androidx.glance.text.Text
 import androidx.glance.text.TextStyle
@@ -41,7 +45,6 @@ import androidx.glance.unit.ColorProvider
 import com.vanguard.portfoliowidget.data.PortfolioRepository
 import com.vanguard.portfoliowidget.domain.Formatters
 import com.vanguard.portfoliowidget.domain.FundAnalytics
-import com.vanguard.portfoliowidget.domain.PortfolioAnalytics
 import com.vanguard.portfoliowidget.domain.PortfolioSummaryAnalytics
 import com.vanguard.portfoliowidget.ui.MainActivity
 
@@ -58,70 +61,127 @@ private val DividerColor = Color(0x18FFFFFF)
 class PortfolioGlanceWidget : GlanceAppWidget() {
 
     companion object {
-        val COMPACT_4X2 = DpSize(250.dp, 110.dp)
-        val FULL_4X4 = DpSize(250.dp, 260.dp)
         const val EXTRA_PORTFOLIO_ID = "extra_portfolio_id"
     }
 
-    override val sizeMode: SizeMode = SizeMode.Responsive(setOf(COMPACT_4X2, FULL_4X4))
+    override val sizeMode: SizeMode = SizeMode.Exact
+
+    override val stateDefinition: GlanceStateDefinition<*> = PreferencesGlanceStateDefinition
+
+    override suspend fun onDelete(context: Context, glanceId: GlanceId) {
+        val appWidgetId = runCatching {
+            GlanceAppWidgetManager(context).getAppWidgetId(glanceId)
+        }.getOrNull()
+        if (appWidgetId != null && appWidgetId != AppWidgetManager.INVALID_APPWIDGET_ID) {
+            WidgetRenderCache.evict(appWidgetId)
+        }
+        super.onDelete(context, glanceId)
+    }
 
     override suspend fun provideGlance(context: Context, id: GlanceId) {
         val repo = PortfolioRepository(context)
         val appWidgetId = GlanceAppWidgetManager(context).getAppWidgetId(id)
-        val binding = repo.getWidgetBinding(appWidgetId)
-        val cfg = repo.loadConfig()
-        val eff = PortfolioAnalytics.resolveEffectivePortfolio(cfg, binding.portfolioId)
-
-        val navOutcome = runCatching { repo.fetchNavHistory(forceRefresh = false, overrideConfig = cfg) }.getOrNull()
-        val analytics = navOutcome?.let {
-            runCatching { PortfolioAnalytics.computeForEntry(it.series, eff.entry, binding.range) }.getOrNull()
-        }
-
-        val heroBitmap = analytics?.let {
-            ChartBitmapRenderer.renderHeroChart(
-                points = it.chartPoints,
-                isPositive = PortfolioAnalytics.isPositive(it.periodReturnPct),
-            )
-        }
-        val sparklines = analytics?.funds?.take(20)?.associate { f ->
-            f.id to ChartBitmapRenderer.renderSparkline(
-                points = f.sparkline,
-                isPositive = f.periodReturnPct >= -0.0005,
-            )
-        }.orEmpty()
-
-        val opacity = cfg.display.backgroundOpacity.coerceIn(0.65, 1.0).toFloat()
-        val cardBg = OledBlack.copy(alpha = opacity)
-        val openAppIntent = Intent(context, MainActivity::class.java).apply {
-            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
-            putExtra(EXTRA_PORTFOLIO_ID, eff.id)
+        val initialBinding = repo.getWidgetBinding(appWidgetId)
+        val initialCfg = repo.loadConfig()
+        val initialSeries = runCatching {
+            repo.fetchNavHistory(forceRefresh = false, overrideConfig = initialCfg).series
+        }.getOrElse {
+            repo.loadBestLocalSeriesSync()
         }
 
         provideContent {
-            val isFull = LocalSize.current.height >= 220.dp
+            val prefs = currentState<Preferences>()
+            // Reading action_seq subscribes this composition to every ActionCallback mutation.
+            @Suppress("UNUSED_EXPRESSION")
+            prefs[WIDGET_ACTION_SEQ_KEY]
+            val portfolioId = prefs[WIDGET_PORTFOLIO_ID_KEY] ?: initialBinding.portfolioId
+            val range = prefs[WIDGET_RANGE_KEY] ?: initialBinding.range
+            val mode = prefs[WIDGET_MODE_KEY] ?: initialBinding.mode
+            val dataRev = prefs[WIDGET_DATA_REV_KEY] ?: 0L
+
+            val snapshot = WidgetRenderCache.getOrCompute(
+                context = context,
+                appWidgetId = appWidgetId,
+                dataRev = dataRev,
+                portfolioId = portfolioId,
+                range = range,
+                fallbackConfig = initialCfg,
+                fallbackSeries = initialSeries,
+            )
+            val cardBg = OledBlack.copy(alpha = snapshot.backgroundOpacity)
+            val openAppIntent = Intent(context, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                putExtra(EXTRA_PORTFOLIO_ID, snapshot.effId)
+            }
+            val size = LocalSize.current
+            val tier = resolveWidgetLayoutTier(size.width.value, size.height.value)
+            val analytics = snapshot.analytics
+            val heroBitmap = snapshot.heroBitmap
+
             if (analytics == null || heroBitmap == null) {
-                EmptyWidgetCard(title = eff.name, bg = cardBg, openIntent = openAppIntent)
-            } else if (isFull) {
-                FullWidgetContent(
-                    title = eff.name,
-                    analytics = analytics,
-                    mode = binding.mode,
-                    range = binding.range,
-                    heroBitmap = heroBitmap,
-                    sparklines = sparklines,
-                    bg = cardBg,
-                    openIntent = openAppIntent,
-                )
+                EmptyWidgetCard(title = snapshot.title, bg = cardBg, openIntent = openAppIntent)
             } else {
-                CompactWidgetContent(
-                    title = eff.name,
-                    analytics = analytics,
-                    mode = binding.mode,
-                    range = binding.range,
-                    heroBitmap = heroBitmap,
-                    bg = cardBg,
-                    openIntent = openAppIntent,
-                )
+                when (tier) {
+                    WidgetLayoutTier.MINI_NARROW -> MiniNarrowWidgetContent(
+                        title = snapshot.title,
+                        analytics = analytics,
+                        mode = mode,
+                        bg = cardBg,
+                        openIntent = openAppIntent,
+                    )
+
+                    WidgetLayoutTier.MINI_WIDE -> MiniWideWidgetContent(
+                        title = snapshot.title,
+                        analytics = analytics,
+                        mode = mode,
+                        heroBitmap = heroBitmap,
+                        bg = cardBg,
+                        openIntent = openAppIntent,
+                    )
+
+                    WidgetLayoutTier.COMPACT_SQUARE -> CompactSquareWidgetContent(
+                        title = snapshot.title,
+                        analytics = analytics,
+                        mode = mode,
+                        range = range,
+                        heroBitmap = heroBitmap,
+                        bg = cardBg,
+                        openIntent = openAppIntent,
+                    )
+
+                    WidgetLayoutTier.NARROW_LIST -> NarrowListWidgetContent(
+                        title = snapshot.title,
+                        analytics = analytics,
+                        mode = mode,
+                        range = range,
+                        heroBitmap = heroBitmap,
+                        bg = cardBg,
+                        openIntent = openAppIntent,
+                    )
+
+                    WidgetLayoutTier.COMPACT_WIDE -> CompactWideWidgetContent(
+                        title = snapshot.title,
+                        analytics = analytics,
+                        mode = mode,
+                        range = range,
+                        heroBitmap = heroBitmap,
+                        bg = cardBg,
+                        openIntent = openAppIntent,
+                    )
+
+                    WidgetLayoutTier.FULL_LIST -> FullWidgetContent(
+                        title = snapshot.title,
+                        analytics = analytics,
+                        mode = mode,
+                        range = range,
+                        heroBitmap = heroBitmap,
+                        sparklines = snapshot.sparklines,
+                        showSparklines = shouldShowSparklines(size.width.value),
+                        compactHeaderChart = size.height.value < 260f,
+                        bg = cardBg,
+                        openIntent = openAppIntent,
+                    )
+                }
             }
         }
     }
@@ -131,52 +191,64 @@ class PortfolioGlanceWidget : GlanceAppWidget() {
             "TER ${if (analytics.weightedOcfPartial) "~" else ""}${Formatters.formatWeightES(it, 2)}"
         }
 
+    private fun resolvePrimaryDisplay(
+        analytics: PortfolioSummaryAnalytics,
+        mode: String,
+        eurDecimals: Int,
+    ): Triple<Boolean, String, Color> {
+        val showEur = mode == "eur" && analytics.hasRealPositions && analytics.totalValueEur != null
+        val isPos = analytics.periodReturnPct >= -0.0005
+        val primaryText = if (showEur && analytics.totalValueEur != null) {
+            Formatters.formatEurES(analytics.totalValueEur, decimals = eurDecimals)
+        } else {
+            Formatters.formatPercentES(analytics.periodReturnPct)
+        }
+        val primaryColor = if (showEur) TextPrimary else if (isPos) AppleGreen else AppleRed
+        return Triple(showEur, primaryText, primaryColor)
+    }
+
     @Composable
     private fun EmptyWidgetCard(title: String, bg: Color, openIntent: Intent) {
         Column(
             modifier = GlanceModifier
                 .fillMaxSize()
                 .background(bg)
-                .cornerRadius(22.dp)
-                .padding(14.dp)
+                .cornerRadius(20.dp)
+                .padding(12.dp)
                 .clickable(actionStartActivity(openIntent)),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Text(text = title, style = TextStyle(color = ColorProvider(TextPrimary), fontSize = 14.sp, fontWeight = FontWeight.Bold))
-            Spacer(GlanceModifier.height(4.dp))
+            Text(
+                text = title,
+                style = TextStyle(color = ColorProvider(TextPrimary), fontSize = 13.sp, fontWeight = FontWeight.Bold),
+                maxLines = 1,
+            )
+            Spacer(GlanceModifier.height(3.dp))
             Text(
                 text = "Toca para cargar cotizaciones…",
-                style = TextStyle(color = ColorProvider(TextSecondary), fontSize = 12.sp),
+                style = TextStyle(color = ColorProvider(TextSecondary), fontSize = 11.sp),
+                maxLines = 2,
             )
         }
     }
 
+    // 2×1 ultra-compact strip (2 direct children)
     @Composable
-    private fun CompactWidgetContent(
+    private fun MiniNarrowWidgetContent(
         title: String,
         analytics: PortfolioSummaryAnalytics,
         mode: String,
-        range: String,
-        heroBitmap: android.graphics.Bitmap,
         bg: Color,
         openIntent: Intent,
     ) {
-        val showEur = mode == "eur" && analytics.hasRealPositions && analytics.totalValueEur != null
-        val isPos = analytics.periodReturnPct >= -0.0005
-        val primaryText = if (showEur && analytics.totalValueEur != null) {
-            Formatters.formatEurES(analytics.totalValueEur, decimals = 0)
-        } else {
-            Formatters.formatPercentES(analytics.periodReturnPct)
-        }
-        val primaryColor = if (showEur) TextPrimary else if (isPos) AppleGreen else AppleRed
-        val terLabel = formatTerLabel(analytics)
-
+        val (showEur, primaryText, primaryColor) = resolvePrimaryDisplay(analytics, mode, eurDecimals = 0)
         Column(
             modifier = GlanceModifier
                 .fillMaxSize()
                 .background(bg)
-                .cornerRadius(22.dp)
-                .padding(horizontal = 14.dp, vertical = 10.dp),
+                .cornerRadius(18.dp)
+                .padding(horizontal = 10.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
             Row(
                 modifier = GlanceModifier.fillMaxWidth(),
@@ -185,9 +257,333 @@ class PortfolioGlanceWidget : GlanceAppWidget() {
                 Text(
                     text = title,
                     modifier = GlanceModifier.defaultWeight().clickable(actionStartActivity(openIntent)),
+                    style = TextStyle(color = ColorProvider(TextPrimary), fontSize = 11.sp, fontWeight = FontWeight.Bold),
+                    maxLines = 1,
+                )
+                ActionPill(
+                    label = if (showEur) "€" else "%",
+                    compact = true,
+                    onClick = actionRunCallback<TogglePrivacyAction>(),
+                )
+            }
+            Row(
+                modifier = GlanceModifier
+                    .fillMaxWidth()
+                    .padding(top = 1.dp)
+                    .clickable(actionStartActivity(openIntent)),
+                verticalAlignment = Alignment.Bottom,
+            ) {
+                Text(
+                    text = primaryText,
+                    modifier = GlanceModifier.defaultWeight(),
+                    style = TextStyle(color = ColorProvider(primaryColor), fontSize = 17.sp, fontWeight = FontWeight.Bold),
+                    maxLines = 1,
+                )
+                Text(
+                    text = Formatters.formatPercentES(analytics.dailyReturnPct),
+                    style = TextStyle(
+                        color = ColorProvider(if (analytics.dailyReturnPct >= 0.0) AppleGreen else AppleRed),
+                        fontSize = 9.5.sp,
+                        fontWeight = FontWeight.Medium,
+                    ),
+                    maxLines = 1,
+                )
+            }
+        }
+    }
+
+    // 3×1 / 4×1 horizontal slim bar (3 direct children)
+    @Composable
+    private fun MiniWideWidgetContent(
+        title: String,
+        analytics: PortfolioSummaryAnalytics,
+        mode: String,
+        heroBitmap: android.graphics.Bitmap,
+        bg: Color,
+        openIntent: Intent,
+    ) {
+        val (showEur, primaryText, primaryColor) = resolvePrimaryDisplay(analytics, mode, eurDecimals = 0)
+        val terLabel = formatTerLabel(analytics)
+        Row(
+            modifier = GlanceModifier
+                .fillMaxSize()
+                .background(bg)
+                .cornerRadius(18.dp)
+                .padding(horizontal = 12.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(
+                modifier = GlanceModifier.defaultWeight().clickable(actionStartActivity(openIntent)),
+            ) {
+                Text(
+                    text = if (terLabel != null) "$title · $terLabel" else title,
+                    style = TextStyle(color = ColorProvider(TextSecondary), fontSize = 9.5.sp, fontWeight = FontWeight.Medium),
+                    maxLines = 1,
+                )
+                Row(verticalAlignment = Alignment.Bottom) {
+                    Text(
+                        text = primaryText,
+                        style = TextStyle(color = ColorProvider(primaryColor), fontSize = 19.sp, fontWeight = FontWeight.Bold),
+                        maxLines = 1,
+                    )
+                    Spacer(GlanceModifier.width(5.dp))
+                    Text(
+                        text = "1D ${Formatters.formatPercentES(analytics.dailyReturnPct)}",
+                        style = TextStyle(
+                            color = ColorProvider(if (analytics.dailyReturnPct >= 0.0) AppleGreen else AppleRed),
+                            fontSize = 9.5.sp,
+                            fontWeight = FontWeight.Medium,
+                        ),
+                        maxLines = 1,
+                    )
+                }
+            }
+            Box(
+                modifier = GlanceModifier
+                    .width(84.dp)
+                    .height(34.dp)
+                    .padding(horizontal = 4.dp)
+                    .clickable(actionStartActivity(openIntent)),
+                contentAlignment = Alignment.Center,
+            ) {
+                Image(
+                    provider = ImageProvider(heroBitmap),
+                    contentDescription = "Gráfico $title",
+                    modifier = GlanceModifier.fillMaxSize(),
+                )
+            }
+            Column(horizontalAlignment = Alignment.End) {
+                ActionPill(
+                    label = if (showEur) "€" else "%",
+                    compact = true,
+                    onClick = actionRunCallback<TogglePrivacyAction>(),
+                )
+                Spacer(GlanceModifier.height(3.dp))
+                ActionPill(
+                    label = "↻",
+                    compact = true,
+                    onClick = actionRunCallback<RefreshWidgetAction>(),
+                )
+            }
+        }
+    }
+
+    // 2×2 narrow & short card (4 direct children)
+    @Composable
+    private fun CompactSquareWidgetContent(
+        title: String,
+        analytics: PortfolioSummaryAnalytics,
+        mode: String,
+        range: String,
+        heroBitmap: android.graphics.Bitmap,
+        bg: Color,
+        openIntent: Intent,
+    ) {
+        val (showEur, primaryText, primaryColor) = resolvePrimaryDisplay(analytics, mode, eurDecimals = 0)
+        val terLabel = formatTerLabel(analytics)
+        Column(
+            modifier = GlanceModifier
+                .fillMaxSize()
+                .background(bg)
+                .cornerRadius(20.dp)
+                .padding(horizontal = 10.dp, vertical = 8.dp),
+        ) {
+            Row(
+                modifier = GlanceModifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = title,
+                    modifier = GlanceModifier.defaultWeight().clickable(actionStartActivity(openIntent)),
+                    style = TextStyle(color = ColorProvider(TextPrimary), fontSize = 11.5.sp, fontWeight = FontWeight.Bold),
+                    maxLines = 1,
+                )
+                ActionPill(
+                    label = if (showEur) "€" else "%",
+                    compact = true,
+                    onClick = actionRunCallback<TogglePrivacyAction>(),
+                )
+                Spacer(GlanceModifier.width(3.dp))
+                ActionPill(
+                    label = "↻",
+                    compact = true,
+                    onClick = actionRunCallback<RefreshWidgetAction>(),
+                )
+            }
+
+            Column(
+                modifier = GlanceModifier
+                    .fillMaxWidth()
+                    .padding(top = 2.dp)
+                    .clickable(actionStartActivity(openIntent)),
+            ) {
+                Text(
+                    text = primaryText,
+                    style = TextStyle(color = ColorProvider(primaryColor), fontSize = 20.sp, fontWeight = FontWeight.Bold),
+                    maxLines = 1,
+                )
+                Text(
+                    text = "1D ${Formatters.formatPercentES(analytics.dailyReturnPct)}${terLabel?.let { " · $it" }.orEmpty()}",
+                    style = TextStyle(color = ColorProvider(TextSecondary), fontSize = 9.sp),
+                    maxLines = 1,
+                )
+            }
+
+            Image(
+                provider = ImageProvider(heroBitmap),
+                contentDescription = "Gráfico $title",
+                modifier = GlanceModifier
+                    .fillMaxWidth()
+                    .defaultWeight()
+                    .padding(vertical = 2.dp)
+                    .clickable(actionStartActivity(openIntent)),
+            )
+
+            RangeBar(ranges = listOf("1M", "YTD", "1A"), active = range, compact = true)
+        }
+    }
+
+    // 2×3 / 2×4 narrow vertical list (5 direct children + LazyColumn)
+    @Composable
+    private fun NarrowListWidgetContent(
+        title: String,
+        analytics: PortfolioSummaryAnalytics,
+        mode: String,
+        range: String,
+        heroBitmap: android.graphics.Bitmap,
+        bg: Color,
+        openIntent: Intent,
+    ) {
+        val (showEur, primaryText, primaryColor) = resolvePrimaryDisplay(analytics, mode, eurDecimals = 0)
+        val terLabel = formatTerLabel(analytics)
+        val firstId = analytics.funds.firstOrNull()?.id
+
+        Column(
+            modifier = GlanceModifier
+                .fillMaxSize()
+                .background(bg)
+                .cornerRadius(20.dp)
+                .padding(horizontal = 10.dp, vertical = 8.dp),
+        ) {
+            // 1. Header
+            Row(
+                modifier = GlanceModifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = title,
+                    modifier = GlanceModifier.defaultWeight().clickable(actionStartActivity(openIntent)),
+                    style = TextStyle(color = ColorProvider(TextPrimary), fontSize = 11.5.sp, fontWeight = FontWeight.Bold),
+                    maxLines = 1,
+                )
+                ActionPill(
+                    label = if (showEur) "€" else "%",
+                    compact = true,
+                    onClick = actionRunCallback<TogglePrivacyAction>(),
+                )
+                Spacer(GlanceModifier.width(3.dp))
+                ActionPill(
+                    label = "↻",
+                    compact = true,
+                    onClick = actionRunCallback<RefreshWidgetAction>(),
+                )
+            }
+
+            // 2. KPI + 1D / TER
+            Column(
+                modifier = GlanceModifier
+                    .fillMaxWidth()
+                    .padding(top = 2.dp)
+                    .clickable(actionStartActivity(openIntent)),
+            ) {
+                Text(
+                    text = primaryText,
+                    style = TextStyle(color = ColorProvider(primaryColor), fontSize = 20.sp, fontWeight = FontWeight.Bold),
+                    maxLines = 1,
+                )
+                Text(
+                    text = "1D ${Formatters.formatPercentES(analytics.dailyReturnPct)}${terLabel?.let { " · $it" }.orEmpty()}",
+                    style = TextStyle(color = ColorProvider(TextSecondary), fontSize = 9.sp),
+                    maxLines = 1,
+                )
+            }
+
+            // 3. Compact chart
+            Image(
+                provider = ImageProvider(heroBitmap),
+                contentDescription = "Evolución $title",
+                modifier = GlanceModifier
+                    .fillMaxWidth()
+                    .height(36.dp)
+                    .padding(top = 2.dp)
+                    .clickable(actionStartActivity(openIntent)),
+            )
+
+            // 4. Range bar
+            Box(modifier = GlanceModifier.fillMaxWidth().padding(top = 2.dp, bottom = 3.dp)) {
+                RangeBar(ranges = listOf("1M", "YTD", "1A"), active = range, compact = true)
+            }
+
+            // 5. Scrollable fund list without sparklines so narrow cards stay readable
+            LazyColumn(
+                modifier = GlanceModifier.fillMaxWidth().defaultWeight(),
+            ) {
+                items(
+                    items = analytics.funds,
+                    itemId = { (it.id.hashCode().toLong() and 0x7FFFFFFFL) + 1L },
+                ) { f ->
+                    Column(modifier = GlanceModifier.fillMaxWidth()) {
+                        if (f.id != firstId) {
+                            Box(modifier = GlanceModifier.fillMaxWidth().height(1.dp).background(DividerColor)) {}
+                        }
+                        NarrowFundRow(fund = f, showEur = showEur, openIntent = openIntent)
+                    }
+                }
+            }
+        }
+    }
+
+    // 3×2 / 4×2 wide compact card (3 direct children)
+    @Composable
+    private fun CompactWideWidgetContent(
+        title: String,
+        analytics: PortfolioSummaryAnalytics,
+        mode: String,
+        range: String,
+        heroBitmap: android.graphics.Bitmap,
+        bg: Color,
+        openIntent: Intent,
+    ) {
+        val (showEur, primaryText, primaryColor) = resolvePrimaryDisplay(analytics, mode, eurDecimals = 0)
+        val terLabel = formatTerLabel(analytics)
+
+        Column(
+            modifier = GlanceModifier
+                .fillMaxSize()
+                .background(bg)
+                .cornerRadius(22.dp)
+                .padding(horizontal = 14.dp, vertical = 9.dp),
+        ) {
+            Row(
+                modifier = GlanceModifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = title,
+                    modifier = GlanceModifier.clickable(actionStartActivity(openIntent)),
                     style = TextStyle(color = ColorProvider(TextPrimary), fontSize = 13.sp, fontWeight = FontWeight.Bold),
                     maxLines = 1,
                 )
+                if (terLabel != null) {
+                    Text(
+                        text = " · $terLabel",
+                        modifier = GlanceModifier.defaultWeight().clickable(actionStartActivity(openIntent)),
+                        style = TextStyle(color = ColorProvider(TextSecondary), fontSize = 9.5.sp, fontWeight = FontWeight.Medium),
+                        maxLines = 1,
+                    )
+                } else {
+                    Spacer(GlanceModifier.defaultWeight())
+                }
                 ActionPill(
                     label = if (showEur) "€" else "%",
                     onClick = actionRunCallback<TogglePrivacyAction>(),
@@ -202,24 +598,25 @@ class PortfolioGlanceWidget : GlanceAppWidget() {
             Row(
                 modifier = GlanceModifier
                     .fillMaxWidth()
-                    .padding(top = 4.dp, bottom = 4.dp)
+                    .defaultWeight()
+                    .padding(vertical = 3.dp)
                     .clickable(actionStartActivity(openIntent)),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Column(modifier = GlanceModifier.defaultWeight()) {
                     Text(
                         text = primaryText,
-                        style = TextStyle(color = ColorProvider(primaryColor), fontSize = 24.sp, fontWeight = FontWeight.Bold),
+                        style = TextStyle(color = ColorProvider(primaryColor), fontSize = 23.sp, fontWeight = FontWeight.Bold),
                         maxLines = 1,
                     )
                     Text(
-                        text = "1D ${Formatters.formatPercentES(analytics.dailyReturnPct)} · ${terLabel ?: Formatters.formatShortDateES(analytics.lastNavDate)}",
-                        style = TextStyle(color = ColorProvider(TextSecondary), fontSize = 10.sp),
+                        text = "1D ${Formatters.formatPercentES(analytics.dailyReturnPct)} · ${Formatters.formatShortDateES(analytics.lastNavDate)}",
+                        style = TextStyle(color = ColorProvider(TextSecondary), fontSize = 9.5.sp),
                         maxLines = 1,
                     )
                 }
                 Box(
-                    modifier = GlanceModifier.width(120.dp).height(46.dp),
+                    modifier = GlanceModifier.width(116.dp).height(46.dp),
                     contentAlignment = Alignment.Center,
                 ) {
                     Image(
@@ -230,10 +627,11 @@ class PortfolioGlanceWidget : GlanceAppWidget() {
                 }
             }
 
-            RangeBar(ranges = listOf("1M", "YTD", "1A"), active = range)
+            RangeBar(ranges = listOf("1M", "YTD", "1A", "3A"), active = range)
         }
     }
 
+    // 3×3 / 4×3 / 4×4 full list card (5 direct children + LazyColumn)
     @Composable
     private fun FullWidgetContent(
         title: String,
@@ -242,17 +640,12 @@ class PortfolioGlanceWidget : GlanceAppWidget() {
         range: String,
         heroBitmap: android.graphics.Bitmap,
         sparklines: Map<String, android.graphics.Bitmap>,
+        showSparklines: Boolean,
+        compactHeaderChart: Boolean,
         bg: Color,
         openIntent: Intent,
     ) {
-        val showEur = mode == "eur" && analytics.hasRealPositions && analytics.totalValueEur != null
-        val isPos = analytics.periodReturnPct >= -0.0005
-        val primaryText = if (showEur && analytics.totalValueEur != null) {
-            Formatters.formatEurES(analytics.totalValueEur, decimals = 2)
-        } else {
-            Formatters.formatPercentES(analytics.periodReturnPct)
-        }
-        val primaryColor = if (showEur) TextPrimary else if (isPos) AppleGreen else AppleRed
+        val (showEur, primaryText, primaryColor) = resolvePrimaryDisplay(analytics, mode, eurDecimals = 2)
         val terLabel = formatTerLabel(analytics)
         val firstId = analytics.funds.firstOrNull()?.id
 
@@ -320,13 +713,13 @@ class PortfolioGlanceWidget : GlanceAppWidget() {
                 )
             }
 
-            // 3. Hero chart (compact height so 5-6 funds fit immediately below)
+            // 3. Hero chart (shorter when height < 260dp so multiple funds fit immediately below)
             Image(
                 provider = ImageProvider(heroBitmap),
                 contentDescription = "Evolución $title",
                 modifier = GlanceModifier
                     .fillMaxWidth()
-                    .height(52.dp)
+                    .height(if (compactHeaderChart) 40.dp else 52.dp)
                     .padding(top = 2.dp)
                     .clickable(actionStartActivity(openIntent)),
             )
@@ -348,9 +741,60 @@ class PortfolioGlanceWidget : GlanceAppWidget() {
                         if (f.id != firstId) {
                             Box(modifier = GlanceModifier.fillMaxWidth().height(1.dp).background(DividerColor)) {}
                         }
-                        FundRow(fund = f, showEur = showEur, spark = sparklines[f.id], openIntent = openIntent)
+                        FundRow(
+                            fund = f,
+                            showEur = showEur,
+                            spark = if (showSparklines) sparklines[f.id] else null,
+                            openIntent = openIntent,
+                        )
                     }
                 }
+            }
+        }
+    }
+
+    @Composable
+    private fun NarrowFundRow(
+        fund: FundAnalytics,
+        showEur: Boolean,
+        openIntent: Intent,
+    ) {
+        val isPos = fund.periodReturnPct >= -0.0005
+        val rightTop = if (showEur && fund.valueEur != null) {
+            Formatters.formatEurES(fund.valueEur, decimals = 0)
+        } else {
+            Formatters.formatWeightES(fund.targetWeight, decimals = 1)
+        }
+        Row(
+            modifier = GlanceModifier
+                .fillMaxWidth()
+                .padding(vertical = 3.dp)
+                .clickable(actionStartActivity(openIntent)),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(modifier = GlanceModifier.defaultWeight()) {
+                Text(
+                    text = fund.shortName,
+                    style = TextStyle(color = ColorProvider(TextPrimary), fontSize = 10.sp, fontWeight = FontWeight.Medium),
+                    maxLines = 1,
+                )
+                Text(
+                    text = rightTop,
+                    style = TextStyle(color = ColorProvider(TextSecondary), fontSize = 8.5.sp),
+                    maxLines = 1,
+                )
+            }
+            Box(
+                modifier = GlanceModifier
+                    .background(if (isPos) AppleGreenSolid else AppleRedSolid)
+                    .cornerRadius(6.dp)
+                    .padding(horizontal = 4.dp, vertical = 1.dp),
+            ) {
+                Text(
+                    text = Formatters.formatPercentES(fund.periodReturnPct),
+                    style = TextStyle(color = ColorProvider(TextPrimary), fontSize = 8.sp, fontWeight = FontWeight.Bold),
+                    maxLines = 1,
+                )
             }
         }
     }
@@ -392,7 +836,7 @@ class PortfolioGlanceWidget : GlanceAppWidget() {
                 Image(
                     provider = ImageProvider(spark),
                     contentDescription = fund.shortName,
-                    modifier = GlanceModifier.width(48.dp).height(18.dp),
+                    modifier = GlanceModifier.width(46.dp).height(17.dp),
                 )
                 Spacer(GlanceModifier.width(5.dp))
             }
@@ -419,24 +863,36 @@ class PortfolioGlanceWidget : GlanceAppWidget() {
     }
 
     @Composable
-    private fun ActionPill(label: String, onClick: androidx.glance.action.Action) {
+    private fun ActionPill(
+        label: String,
+        compact: Boolean = false,
+        onClick: androidx.glance.action.Action,
+    ) {
         Box(
             modifier = GlanceModifier
                 .background(SurfacePill)
-                .cornerRadius(8.dp)
-                .padding(horizontal = 7.dp, vertical = 2.dp)
+                .cornerRadius(if (compact) 7.dp else 8.dp)
+                .padding(horizontal = if (compact) 5.dp else 7.dp, vertical = if (compact) 1.dp else 2.dp)
                 .clickable(onClick),
             contentAlignment = Alignment.Center,
         ) {
             Text(
                 text = label,
-                style = TextStyle(color = ColorProvider(TextPrimary), fontSize = 11.sp, fontWeight = FontWeight.Bold),
+                style = TextStyle(
+                    color = ColorProvider(TextPrimary),
+                    fontSize = if (compact) 10.sp else 11.sp,
+                    fontWeight = FontWeight.Bold,
+                ),
             )
         }
     }
 
     @Composable
-    private fun RangeBar(ranges: List<String>, active: String) {
+    private fun RangeBar(
+        ranges: List<String>,
+        active: String,
+        compact: Boolean = false,
+    ) {
         Row(
             modifier = GlanceModifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
@@ -448,7 +904,7 @@ class PortfolioGlanceWidget : GlanceAppWidget() {
                         .defaultWeight()
                         .background(if (selected) SurfacePill else Color.Transparent)
                         .cornerRadius(6.dp)
-                        .padding(vertical = 2.dp)
+                        .padding(vertical = if (compact) 1.dp else 2.dp)
                         .clickable(
                             actionRunCallback<SelectRangeAction>(
                                 actionParametersOf(PARAM_RANGE_KEY to r),
@@ -460,7 +916,7 @@ class PortfolioGlanceWidget : GlanceAppWidget() {
                         text = r,
                         style = TextStyle(
                             color = ColorProvider(if (selected) TextPrimary else TextSecondary),
-                            fontSize = 10.sp,
+                            fontSize = if (compact) 9.sp else 10.sp,
                             fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
                         ),
                     )

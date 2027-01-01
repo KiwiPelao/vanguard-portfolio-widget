@@ -4,16 +4,16 @@ import android.content.Context
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
-import androidx.glance.appwidget.updateAll
 import com.vanguard.portfoliowidget.domain.ALL_PORTFOLIOS_ID
 import com.vanguard.portfoliowidget.domain.AppJson
+import com.vanguard.portfoliowidget.domain.FundNavSeries
 import com.vanguard.portfoliowidget.domain.NavCacheFile
 import com.vanguard.portfoliowidget.domain.PortfolioConfigV2
 import com.vanguard.portfoliowidget.domain.PrettyJson
 import com.vanguard.portfoliowidget.domain.collectUniqueFetchSpecs
 import com.vanguard.portfoliowidget.domain.createDefaultConfigV2
 import com.vanguard.portfoliowidget.domain.parseOrMigrateConfigJson
-import com.vanguard.portfoliowidget.widget.PortfolioGlanceWidget
+import com.vanguard.portfoliowidget.widget.WidgetUpdater
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
@@ -46,7 +46,7 @@ class PortfolioRepository(private val context: Context) {
     val driveFileIdKey = stringPreferencesKey("drive_file_id")
     val driveLastSyncKey = stringPreferencesKey("drive_last_sync")
 
-    suspend fun loadConfig(): PortfolioConfigV2 = withContext(Dispatchers.IO) {
+    fun loadConfigSync(): PortfolioConfigV2 {
         if (configFile.exists()) {
             runCatching {
                 val raw = configFile.readText()
@@ -55,10 +55,14 @@ class PortfolioRepository(private val context: Context) {
                     v1BackupFile.writeText(raw)
                     configFile.writeText(PrettyJson.encodeToString(PortfolioConfigV2.serializer(), res.config))
                 }
-                return@withContext res.config
+                return res.config
             }
         }
-        createDefaultConfigV2()
+        return createDefaultConfigV2()
+    }
+
+    suspend fun loadConfig(): PortfolioConfigV2 = withContext(Dispatchers.IO) {
+        loadConfigSync()
     }
 
     suspend fun saveConfig(config: PortfolioConfigV2, notifyWidgets: Boolean = true): PortfolioConfigV2 =
@@ -69,7 +73,7 @@ class PortfolioRepository(private val context: Context) {
             )
             configFile.writeText(PrettyJson.encodeToString(PortfolioConfigV2.serializer(), stamped))
             if (notifyWidgets) {
-                runCatching { PortfolioGlanceWidget().updateAll(context) }
+                refreshAllWidgets()
             }
             stamped
         }
@@ -103,6 +107,19 @@ class PortfolioRepository(private val context: Context) {
             val raw = context.assets.open("liveSnapshot.json").bufferedReader().use { it.readText() }
             AppJson.decodeFromString(NavCacheFile.serializer(), raw)
         }.getOrNull()
+    }
+
+    fun loadBestLocalSeriesSync(): Map<String, FundNavSeries> {
+        if (navCacheFile.exists()) {
+            runCatching {
+                val cached = AppJson.decodeFromString(NavCacheFile.serializer(), navCacheFile.readText())
+                if (cached.series.isNotEmpty()) return cached.series
+            }
+        }
+        return runCatching {
+            val raw = context.assets.open("liveSnapshot.json").bufferedReader().use { it.readText() }
+            AppJson.decodeFromString(NavCacheFile.serializer(), raw).series
+        }.getOrDefault(emptyMap())
     }
 
     private fun isCacheFresh(cache: NavCacheFile): Boolean {
@@ -206,6 +223,6 @@ class PortfolioRepository(private val context: Context) {
     }
 
     suspend fun refreshAllWidgets() {
-        runCatching { PortfolioGlanceWidget().updateAll(context) }
+        runCatching { WidgetUpdater.refreshAll(context, this) }
     }
 }

@@ -19,8 +19,8 @@ object ChartBitmapRenderer {
     fun renderHeroChart(
         points: List<PortfolioChartPoint>,
         isPositive: Boolean,
-        widthPx: Int = 540,
-        heightPx: Int = 150,
+        widthPx: Int = 420,
+        heightPx: Int = 116,
     ): Bitmap {
         val bitmap = Bitmap.createBitmap(widthPx, heightPx, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(bitmap)
@@ -107,8 +107,8 @@ object ChartBitmapRenderer {
     fun renderSparkline(
         points: List<FundSparklinePoint>,
         isPositive: Boolean,
-        widthPx: Int = 104,
-        heightPx: Int = 36,
+        widthPx: Int = 92,
+        heightPx: Int = 30,
     ): Bitmap {
         val bitmap = Bitmap.createBitmap(widthPx, heightPx, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(bitmap)
